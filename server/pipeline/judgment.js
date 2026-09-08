@@ -123,9 +123,12 @@ async function judgeCandidates(candidates = [], agentId = 'sable') {
             ],
             response_format: { type: 'json_object' },
             temperature: 0.1,
-            max_tokens: 512,
+            max_tokens: 1024,
           });
           responseText = completion.choices[0]?.message?.content?.trim() || '';
+          // Robust JSON extraction — handle wrapped or partial responses
+          const jsonMatch = responseText.match(/{[\s\S]*}/);
+          if (jsonMatch) responseText = jsonMatch[0];
         }
 
         if (responseText) break;
@@ -145,7 +148,20 @@ async function judgeCandidates(candidates = [], agentId = 'sable') {
 
     if (!responseText) throw new Error('All inference paths failed — no response received.');
 
-    const parsed = JSON.parse(responseText);
+    // Robust JSON parse — extract JSON object even if response has extra text
+    let parsed;
+    try {
+      parsed = JSON.parse(responseText);
+    } catch (_) {
+      const jsonMatch = responseText.match(/{[\s\S]*}/);
+      if (jsonMatch) {
+        try { parsed = JSON.parse(jsonMatch[0]); } catch (e2) {
+          throw new Error(`Failed to parse judgment JSON: ${e2.message}. Raw: ${responseText.substring(0, 200)}`);
+        }
+      } else {
+        throw new Error(`No JSON found in response: ${responseText.substring(0, 200)}`);
+      }
+    }
     const rawJudgments = parsed.judgments || [];
 
     const db = getDb();

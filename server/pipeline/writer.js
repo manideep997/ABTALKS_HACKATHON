@@ -119,9 +119,12 @@ ${memoryText}
             ],
             response_format: { type: 'json_object' },
             temperature: 0.7,
-            max_tokens: 512,
+            max_tokens: 1024,
           });
           responseText = completion.choices[0]?.message?.content?.trim() || '';
+          // Robust JSON extraction — handle wrapped or partial responses
+          const jsonMatch = responseText.match(/{[\s\S]*}/);
+          if (jsonMatch) responseText = jsonMatch[0];
         }
 
         if (responseText) break;

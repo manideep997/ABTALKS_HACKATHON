@@ -184,6 +184,10 @@ router.get('/stats', (req, res) => {
 
 /**
  * POST /api/agent/simulate
+ * Handles 3 cases:
+ *  1. Title only         — resolves URL via OpenAlex/Semantic Scholar, falls back to title-only context
+ *  2. Title + URL        — fetches content from the URL directly
+ *  3. Title + URL + Abstract — uses abstract directly, skips web fetch
  */
 router.post('/simulate', async (req, res) => {
   const { title, snippet, url } = req.body || {};
@@ -193,27 +197,51 @@ router.post('/simulate', async (req, res) => {
 
   const agentId = req.query.agentId || req.body.agentId || config.PERSONA.id;
   let targetUrl = url && url.trim().startsWith('http') ? url.trim() : null;
+  let fetchedContent = null;
 
-  if (!targetUrl) {
-    console.log(`[SIMULATE] No URL provided — resolving title to real paper URL...`);
+  // CASE 3: Title + URL + Abstract — use abstract directly, skip web fetch
+  if (targetUrl && snippet && snippet.trim()) {
+    console.log(`[SIMULATE] Case 3: title + URL + abstract — using abstract directly.`);
+    fetchedContent = `Paper Title: ${title.trim()}\nAbstract: ${snippet.trim()}`;
+  }
+  // CASE 2: Title + URL — fetch from the URL
+  else if (targetUrl) {
+    console.log(`[SIMULATE] Case 2: title + URL — fetching from: ${targetUrl}`);
+    fetchedContent = await fetchWebContent(targetUrl, title.trim()).catch(e => {
+      console.log(`[SIMULATE] Web fetch failed: ${e.message}`);
+      return null;
+    });
+  }
+  // CASE 1: Title only — resolve URL then fetch, or proceed with title context alone
+  else {
+    console.log(`[SIMULATE] Case 1: title only — resolving via OpenAlex/Semantic Scholar...`);
     try {
       targetUrl = await resolveTitleToUrl(title.trim());
     } catch (e) {
       console.log(`[SIMULATE] Title resolution error: ${e.message}`);
     }
 
-    if (!targetUrl) {
-      return res.status(404).json({
-        error: `Could not resolve "${title.trim()}" to a specific paper. Try providing the paper's direct URL (arXiv, DOI, etc.) for accurate evaluation.`,
+    if (targetUrl) {
+      console.log(`[SIMULATE] Resolved title to: ${targetUrl}`);
+      fetchedContent = await fetchWebContent(targetUrl, title.trim()).catch(e => {
+        console.log(`[SIMULATE] Web fetch failed: ${e.message}`);
+        return null;
       });
+    } else {
+      // Could not resolve URL — proceed with title as context (don't 404)
+      console.log(`[SIMULATE] Could not resolve URL — proceeding with title-only context.`);
+      targetUrl = `https://scholar.google.com/scholar?q=${encodeURIComponent(title.trim())}`;
+      fetchedContent = `Paper Title: ${title.trim()}\n(No URL provided or resolved — evaluation based on title context only.)`;
     }
-    console.log(`[SIMULATE] Resolved title to: ${targetUrl}`);
   }
 
-  console.log(`[SIMULATE] Fetching web content from: ${targetUrl}`);
-  const fetchedContent = await fetchWebContent(targetUrl, title.trim());
+  // If snippet provided as extra context but no fetchedContent yet, use it
+  if (!fetchedContent && snippet && snippet.trim()) {
+    fetchedContent = `Paper Title: ${title.trim()}\nAbstract: ${snippet.trim()}`;
+  }
+
   if (fetchedContent) {
-    console.log(`[SIMULATE] Fetched ${fetchedContent.length} chars.`);
+    console.log(`[SIMULATE] Context length: ${fetchedContent.length} chars.`);
   }
 
   const candidate = {
@@ -259,6 +287,7 @@ router.post('/simulate', async (req, res) => {
     return res.status(500).json({ error: err.message });
   }
 });
+
 
 /**
  * GET /api/agent/list
