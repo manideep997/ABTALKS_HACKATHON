@@ -3,9 +3,11 @@
 const path = require('path');
 const fs   = require('fs');
 
-// DB path: prefer DATABASE_PATH env var (set when using a Railway Volume mount,
-// e.g. /data/sable.db). Falls back to project root for local dev.
-const DB_PATH = process.env.DATABASE_PATH || path.join(__dirname, '..', '..', 'sable.db');
+// DB path: use /tmp on Vercel (only writable dir in serverless), or DATABASE_PATH
+// env var (Railway Volume), or project root for local dev.
+const isVercel = !!process.env.VERCEL;
+const DB_PATH = process.env.DATABASE_PATH ||
+  (isVercel ? '/tmp/sable.db' : require('path').join(__dirname, '..', '..', 'sable.db'));
 const DB_DIR  = path.dirname(DB_PATH);
 
 let db;

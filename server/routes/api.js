@@ -274,4 +274,32 @@ router.get('/list', (req, res) => {
   }
 });
 
+/**
+ * GET /api/agent/cron
+ * Called by Vercel Cron every 30 minutes (replaces in-process node-cron on serverless).
+ * Protected by CRON_SECRET env var when set.
+ */
+router.get('/cron', async (req, res) => {
+  const secret = process.env.CRON_SECRET;
+  if (secret && req.headers.authorization !== `Bearer ${secret}`) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+
+  console.log('[CRON] Vercel cron tick received.');
+  try {
+    const db = getDb();
+    const agents = db.prepare('SELECT id FROM agents').all();
+    const results = [];
+    for (const agent of agents) {
+      console.log(`[CRON] Running scheduled cycle for agent: ${agent.id}`);
+      const outcome = await runCycle(agent.id);
+      results.push({ agentId: agent.id, outcome });
+    }
+    return res.json({ status: 'completed', results });
+  } catch (err) {
+    console.error(`[CRON ERROR] ${err.message}`);
+    return res.status(500).json({ error: err.message });
+  }
+});
+
 module.exports = router;

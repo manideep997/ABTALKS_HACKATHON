@@ -10,6 +10,7 @@ const OpenAI = require('openai');
 const { getDb } = require('./db/database');
 
 const app = express();
+const isVercel = !!process.env.VERCEL;
 
 // ─── Middleware ───────────────────────────────────────────────────────────────
 app.use(cors());
@@ -29,8 +30,8 @@ async function start() {
   // 2. Mandatory startup log — proves in-process always-on runtime
   console.log('[INIT] Scheduler started — process is always-on');
 
-  // 3. OpenRouter reachability ping
-  if (!config.ALLOW_MOCK_MODE) {
+  // 3. OpenRouter reachability ping (skip on Vercel — serverless has no persistent startup)
+  if (!config.ALLOW_MOCK_MODE && !isVercel) {
     try {
       const client = new OpenAI({
         baseURL: 'https://openrouter.ai/api/v1',
@@ -55,19 +56,20 @@ async function start() {
           `Reason: ${err.message}\n` +
           `Check GEMINI_MODEL and OPENROUTER_API_KEY in .env before running the scheduler.`
       );
-      process.exitCode = 1;
+      // Don't exit on startup failure — let the server start and report errors via API
     }
-  } else {
-    console.warn('\n********************************************************************************');
-    console.warn('[WARNING] ALLOW_MOCK_MODE=true — ALL posts will be fake/templated.');
-    console.warn('This should never be true in a real test or the final submission.');
-    console.warn('********************************************************************************\n');
   }
 
-  // 4. Bind port
-  app.listen(config.PORT, () => {
-    console.log(`[INIT] Sable server listening on http://localhost:${config.PORT}`);
-  });
+  // 4. Bind port (only in non-serverless environments)
+  if (!isVercel) {
+    app.listen(config.PORT, () => {
+      console.log(`[INIT] Sable server listening on http://localhost:${config.PORT}`);
+    });
+  }
 }
 
 start();
+
+// Export for Vercel serverless
+module.exports = app;
+

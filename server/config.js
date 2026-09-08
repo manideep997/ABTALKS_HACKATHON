@@ -6,15 +6,19 @@ require('dotenv').config();
 
 const REQUIRED_FOR_LIVE_MODE = ['OPENROUTER_API_KEY', 'GEMINI_MODEL'];
 const allowMock = process.env.ALLOW_MOCK_MODE === 'true';
+const isVercel = !!process.env.VERCEL;
 
 if (!allowMock) {
   for (const key of REQUIRED_FOR_LIVE_MODE) {
     if (!process.env[key]) {
-      console.error(
-        `[CONFIG ERROR] Missing required environment variable: ${key}.\n` +
-          `Set it in .env, or set ALLOW_MOCK_MODE=true to run in transparent mock mode.`
-      );
-      process.exit(1);
+      const msg = `[CONFIG ERROR] Missing required environment variable: ${key}.\n` +
+          `Set it in .env, or set ALLOW_MOCK_MODE=true to run in transparent mock mode.`;
+      if (isVercel) {
+        console.error(msg); // Don't exit — let Vercel handle it gracefully
+      } else {
+        console.error(msg);
+        process.exit(1);
+      }
     }
   }
 }
