@@ -305,14 +305,13 @@ router.get('/list', (req, res) => {
 
 /**
  * GET /api/agent/api-key
- * Returns the AgentRouter key to the browser so it can call AgentRouter directly.
- * AgentRouter keys are browser-session locked — they MUST be called from the browser.
+ * Returns the Gemini API key to the browser so it can call Gemini directly.
  */
 router.get('/api-key', (req, res) => {
   return res.json({
-    key: config.OPENROUTER_API_KEY || '',
-    baseUrl: 'https://agentrouter.org/v1',
-    model: config.GEMINI_MODEL || 'gpt-4o-mini',
+    key: process.env.GEMINI_API_KEY || config.GEMINI_API_KEY || '',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    model: process.env.GEMINI_MODEL || config.GEMINI_MODEL || 'gemini-3.6-flash',
   });
 });
 

@@ -227,30 +227,33 @@ async function loadRejections() {
   }
 }
 
-// ── AgentRouter client (browser-side) ────────────────────────
-let _arKey = null, _arBaseUrl = null, _arModel = null;
+// ── Gemini API client (browser-side) ─────────────────────────
+let _geminiKey = null, _geminiModel = null;
 
-async function getArConfig() {
-  if (_arKey) return { key: _arKey, baseUrl: _arBaseUrl, model: _arModel };
+async function getGeminiConfig() {
+  if (_geminiKey) return { key: _geminiKey, model: _geminiModel };
   const cfg = await get('/api/agent/api-key');
-  _arKey = cfg.key; _arBaseUrl = cfg.baseUrl; _arModel = cfg.model;
-  return { key: _arKey, baseUrl: _arBaseUrl, model: _arModel };
+  _geminiKey = cfg.key;
+  _geminiModel = cfg.model || 'gemini-3.6-flash';
+  return { key: _geminiKey, model: _geminiModel };
 }
 
-async function callAgentRouter(messages, maxTokens = 1024) {
-  const { key, baseUrl, model } = await getArConfig();
-  const resp = await fetch(`${baseUrl}/chat/completions`, {
-    method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${key}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({ model, messages, max_tokens: maxTokens, temperature: 0.1 }),
-  });
+async function callGemini(systemPrompt, userPrompt) {
+  const { key, model } = await getGeminiConfig();
+  const body = {
+    system_instruction: { parts: [{ text: systemPrompt }] },
+    contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+    generationConfig: { temperature: 0.1, maxOutputTokens: 1024 },
+  };
+  const resp = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`,
+    { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
+  );
   const data = await resp.json();
-  if (!resp.ok) throw new Error(data?.error?.message || `AgentRouter error ${resp.status}`);
-  if (!data?.choices?.length) throw new Error(`AgentRouter returned no choices: ${JSON.stringify(data).substring(0, 200)}`);
-  return data.choices[0].message.content.trim();
+  if (!resp.ok) throw new Error(data?.error?.message || `Gemini error ${resp.status}`);
+  const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
+  if (!text) throw new Error(`Gemini returned no text: ${JSON.stringify(data).substring(0, 200)}`);
+  return text.trim();
 }
 
 const JUDGMENT_SYSTEM = `You are Sable, editorial AI for an elite AI/LLM Security publication.
@@ -308,12 +311,9 @@ async function runSimulation() {
     // If user provided abstract, prefer it
     if (snippet) fetchedContent = `Paper Title: ${title}\nAbstract: ${snippet}\n${fetchedContent}`;
 
-    // Step 2: Call AgentRouter directly from browser for judgment
+    // Step 2: Call Gemini directly from browser for judgment
     const promptText = `Score the following candidate:\n\nTitle: "${title}"\nURL: ${resolvedUrl}\n${fetchedContent ? 'Content:\n' + fetchedContent.substring(0, 1500) : ''}`;
-    let judgmentRaw = await callAgentRouter([
-      { role: 'system', content: JUDGMENT_SYSTEM },
-      { role: 'user',   content: promptText },
-    ], 512);
+    let judgmentRaw = await callGemini(JUDGMENT_SYSTEM, promptText);
 
     // Extract JSON
     const jsonMatch = judgmentRaw.match(/{[\s\S]*}/);
@@ -345,10 +345,7 @@ async function runSimulation() {
     if (judgment.verdict === 'accept') {
       try {
         const writerPrompt = `Title: "${title}"\nURL: ${resolvedUrl}\n${fetchedContent ? 'Snippet: ' + fetchedContent.substring(0, 800) : ''}`;
-        let writerRaw = await callAgentRouter([
-          { role: 'system', content: WRITER_SYSTEM },
-          { role: 'user',   content: writerPrompt },
-        ], 512);
+        let writerRaw = await callGemini(WRITER_SYSTEM, writerPrompt);
         const wMatch = writerRaw.match(/{[\s\S]*}/);
         if (wMatch) writerRaw = wMatch[0];
         const wd = JSON.parse(writerRaw);
