@@ -17,14 +17,10 @@ function getNvidiaClient() {
   });
 }
 
-function getOpenRouterClient() {
+function getAgentRouterClient() {
   return new OpenAI({
-    baseURL: 'https://openrouter.ai/api/v1',
+    baseURL: 'https://agentrouter.org/v1',
     apiKey: config.OPENROUTER_API_KEY,
-    defaultHeaders: {
-      'HTTP-Referer': 'https://sable-agent.railway.app',
-      'X-Title': 'Sable - Autonomous AI Security Researcher',
-    },
   });
 }
 
@@ -115,19 +111,19 @@ async function judgeCandidates(candidates = [], agentId = 'sable') {
           }
         }
 
-        // PATH 3: OpenRouter fallback
+        // PATH 3: AgentRouter fallback (supports GPT + Claude)
         if (!responseText && config.OPENROUTER_API_KEY) {
-          console.log(`[JUDGMENT] Submitting to OpenRouter (openai/gpt-4o-mini)... (Attempt ${attempt}/3)`);
-          const orClient = getOpenRouterClient();
-          const completion = await orClient.chat.completions.create({
-            model: 'openai/gpt-4o-mini',
+          console.log(`[JUDGMENT] Submitting to AgentRouter (gpt-4o-mini)... (Attempt ${attempt}/3)`);
+          const arClient = getAgentRouterClient();
+          const completion = await arClient.chat.completions.create({
+            model: 'gpt-4o-mini',
             messages: [
               { role: 'system', content: SYSTEM_PROMPT },
               { role: 'user', content: promptText },
             ],
             response_format: { type: 'json_object' },
             temperature: 0.1,
-            max_tokens: 120,
+            max_tokens: 512,
           });
           responseText = completion.choices[0]?.message?.content?.trim() || '';
         }

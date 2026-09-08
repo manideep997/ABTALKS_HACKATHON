@@ -34,12 +34,8 @@ async function start() {
   if (!config.ALLOW_MOCK_MODE && !isVercel) {
     try {
       const client = new OpenAI({
-        baseURL: 'https://openrouter.ai/api/v1',
+        baseURL: 'https://agentrouter.org/v1',
         apiKey: config.OPENROUTER_API_KEY,
-        defaultHeaders: {
-          'HTTP-Referer': 'https://sable-agent.railway.app',
-          'X-Title': 'Sable - Autonomous AI Security Researcher',
-        },
       });
 
       // Minimal completion call
