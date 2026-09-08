@@ -42,9 +42,9 @@ async function start() {
       const completion = await client.chat.completions.create({
         model: config.GEMINI_MODEL,
         messages: [{ role: 'user', content: 'Say the single word: ready' }],
-        max_tokens: 50,
+        max_tokens: 10,
       });
-      const reply = completion.choices[0]?.message?.content?.trim() || '';
+      const reply = completion?.choices?.[0]?.message?.content?.trim() || '(no reply)';
       console.log(`[INIT] Gemini model "${config.GEMINI_MODEL}" reachable via OpenRouter — response: "${reply}"`);
     } catch (err) {
       console.error(

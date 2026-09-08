@@ -121,10 +121,12 @@ async function judgeCandidates(candidates = [], agentId = 'sable') {
               { role: 'system', content: SYSTEM_PROMPT },
               { role: 'user', content: promptText },
             ],
-            response_format: { type: 'json_object' },
             temperature: 0.1,
             max_tokens: 1024,
           });
+          if (!completion?.choices?.length) {
+            throw new Error(`AgentRouter returned no choices. Response: ${JSON.stringify(completion).substring(0, 200)}`);
+          }
           responseText = completion.choices[0]?.message?.content?.trim() || '';
           // Robust JSON extraction — handle wrapped or partial responses
           const jsonMatch = responseText.match(/{[\s\S]*}/);
