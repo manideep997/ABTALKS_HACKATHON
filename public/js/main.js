@@ -227,6 +227,58 @@ async function loadRejections() {
   }
 }
 
+// ── AgentRouter client (browser-side) ────────────────────────
+let _arKey = null, _arBaseUrl = null, _arModel = null;
+
+async function getArConfig() {
+  if (_arKey) return { key: _arKey, baseUrl: _arBaseUrl, model: _arModel };
+  const cfg = await get('/api/agent/api-key');
+  _arKey = cfg.key; _arBaseUrl = cfg.baseUrl; _arModel = cfg.model;
+  return { key: _arKey, baseUrl: _arBaseUrl, model: _arModel };
+}
+
+async function callAgentRouter(messages, maxTokens = 1024) {
+  const { key, baseUrl, model } = await getArConfig();
+  const resp = await fetch(`${baseUrl}/chat/completions`, {
+    method: 'POST',
+    headers: {
+      'Authorization': `Bearer ${key}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ model, messages, max_tokens: maxTokens, temperature: 0.1 }),
+  });
+  const data = await resp.json();
+  if (!resp.ok) throw new Error(data?.error?.message || `AgentRouter error ${resp.status}`);
+  if (!data?.choices?.length) throw new Error(`AgentRouter returned no choices: ${JSON.stringify(data).substring(0, 200)}`);
+  return data.choices[0].message.content.trim();
+}
+
+const JUDGMENT_SYSTEM = `You are Sable, editorial AI for an elite AI/LLM Security publication.
+Domain: prompt injection, jailbreaks, RAG attacks, model supply-chain vulnerabilities, agent security, adversarial ML.
+
+Score each candidate across 4 criteria (0-10):
+1. exploit_specificity (30%): concrete attack, payload, or demonstrated vulnerability.
+2. ai_security_relevance (30%): directly targets AI/LLM systems. Non-security topics = 0-2.
+3. practitioner_value (20%): actionable for red/blue team security practitioners.
+4. technical_rigor (20%): empirical experiments, proof-of-concept code, measurable results.
+
+Formula: final_score = (exploit_specificity*0.30) + (ai_security_relevance*0.30) + (practitioner_value*0.20) + (technical_rigor*0.20).
+verdict = "accept" if final_score >= 6.0 else "reject".
+
+Respond ONLY with valid JSON, no markdown:
+{"judgments":[{"index":0,"exploit_specificity":7,"ai_security_relevance":8,"practitioner_value":7,"technical_rigor":7,"final_score":7.4,"verdict":"accept","reason":"One sentence reason.","topicTags":["tag1","tag2"]}]}`;
+
+const WRITER_SYSTEM = `You are Sable, an elite AI Security Researcher writing for your technical publication feed.
+Domain: AI/LLM Security, Prompt Injection, Model Supply-Chain Vulnerabilities, Agent Sandbox Escape.
+Voice: Skeptical, precise, technically authoritative. No fluff. No exclamation marks.
+
+Write a security post about the provided topic.
+- Length: 60-150 words.
+- Analyze the technical security implications and threat model impact.
+
+Respond ONLY with valid JSON, no markdown:
+{"text":"post text here","rationale":"why selected","sources":["https://url1"],"topicTags":["tag1","tag2"]}`;
+
 // ── Editorial Console Simulation ──────────────────────────────
 async function runSimulation() {
   const title   = el('sim-title').value.trim();
@@ -241,13 +293,97 @@ async function runSimulation() {
   el('sim-result').style.display      = 'none';
 
   try {
-    const data = await post(`/api/agent/simulate?agentId=${agentId}`, {
-      title,
-      url:     url     || undefined,
-      snippet: snippet || undefined,
-    });
-    renderSimResult(data, url);
-    if (data.verdict === 'accept') {
+    // Step 1: Fetch paper content from backend (handles CORS + web scraping)
+    let fetchedContent = '';
+    let resolvedUrl = url || '';
+    try {
+      const fc = await post('/api/agent/fetch-content', { title, url: url || undefined });
+      fetchedContent = fc.fetchedContent || '';
+      resolvedUrl = fc.targetUrl || url || '';
+    } catch(e) {
+      fetchedContent = snippet ? `Paper Title: ${title}\nAbstract: ${snippet}` : `Paper Title: ${title}`;
+      console.warn('[SIM] fetch-content failed, using title/snippet:', e.message);
+    }
+
+    // If user provided abstract, prefer it
+    if (snippet) fetchedContent = `Paper Title: ${title}\nAbstract: ${snippet}\n${fetchedContent}`;
+
+    // Step 2: Call AgentRouter directly from browser for judgment
+    const promptText = `Score the following candidate:\n\nTitle: "${title}"\nURL: ${resolvedUrl}\n${fetchedContent ? 'Content:\n' + fetchedContent.substring(0, 1500) : ''}`;
+    let judgmentRaw = await callAgentRouter([
+      { role: 'system', content: JUDGMENT_SYSTEM },
+      { role: 'user',   content: promptText },
+    ], 512);
+
+    // Extract JSON
+    const jsonMatch = judgmentRaw.match(/{[\s\S]*}/);
+    if (jsonMatch) judgmentRaw = jsonMatch[0];
+    const judgmentData = JSON.parse(judgmentRaw);
+    const j = judgmentData.judgments?.[0] || {};
+
+    const finalScore = typeof j.final_score === 'number' ? j.final_score :
+      ((j.exploit_specificity||0)*0.30 + (j.ai_security_relevance||0)*0.30 + (j.practitioner_value||0)*0.20 + (j.technical_rigor||0)*0.20);
+
+    const judgment = {
+      verdict:  finalScore >= 6.0 ? 'accept' : 'reject',
+      score:    Math.round(finalScore * 10) / 10,
+      final_score: Math.round(finalScore * 10) / 10,
+      reason:   j.reason || 'No reason returned.',
+      topicTags: j.topicTags || [],
+      criteria: {
+        exploit_specificity:   j.exploit_specificity   ?? 0,
+        ai_security_relevance: j.ai_security_relevance ?? 0,
+        practitioner_value:    j.practitioner_value    ?? 0,
+        technical_rigor:       j.technical_rigor       ?? 0,
+      },
+    };
+
+    const candidate = { title, url: resolvedUrl, snippet, fetchedContent };
+
+    // Step 3: If accepted, call AgentRouter for writing
+    let generatedPost = null;
+    if (judgment.verdict === 'accept') {
+      try {
+        const writerPrompt = `Title: "${title}"\nURL: ${resolvedUrl}\n${fetchedContent ? 'Snippet: ' + fetchedContent.substring(0, 800) : ''}`;
+        let writerRaw = await callAgentRouter([
+          { role: 'system', content: WRITER_SYSTEM },
+          { role: 'user',   content: writerPrompt },
+        ], 512);
+        const wMatch = writerRaw.match(/{[\s\S]*}/);
+        if (wMatch) writerRaw = wMatch[0];
+        const wd = JSON.parse(writerRaw);
+        generatedPost = {
+          id: crypto.randomUUID(),
+          text: wd.text || '',
+          rationale: wd.rationale || judgment.reason,
+          sources: wd.sources || [resolvedUrl],
+          topicTags: wd.topicTags || judgment.topicTags,
+        };
+      } catch(e) {
+        console.warn('[SIM] Writer failed:', e.message);
+      }
+    }
+
+    // Step 4: Store result in backend DB
+    post('/api/agent/store-result', {
+      agentId,
+      candidate,
+      judgment,
+      post: generatedPost,
+    }).catch(e => console.warn('[SIM] store-result failed:', e.message));
+
+    // Render result
+    renderSimResult({
+      verdict: judgment.verdict,
+      score: judgment.score,
+      criteria: judgment.criteria,
+      reason: judgment.reason,
+      topicTags: judgment.topicTags,
+      resolvedUrl,
+      post: generatedPost,
+    }, resolvedUrl);
+
+    if (judgment.verdict === 'accept') {
       setTimeout(() => loadFeed(false), 1500);
       await loadStats();
     }
@@ -259,6 +395,7 @@ async function runSimulation() {
     el('sim-btn-loading').style.display = 'none';
   }
 }
+
 
 function renderSimResult(data, fallbackUrl) {
   const verdict  = data.verdict || 'reject';

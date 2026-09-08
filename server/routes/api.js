@@ -304,6 +304,108 @@ router.get('/list', (req, res) => {
 });
 
 /**
+ * GET /api/agent/api-key
+ * Returns the AgentRouter key to the browser so it can call AgentRouter directly.
+ * AgentRouter keys are browser-session locked — they MUST be called from the browser.
+ */
+router.get('/api-key', (req, res) => {
+  return res.json({
+    key: config.OPENROUTER_API_KEY || '',
+    baseUrl: 'https://agentrouter.org/v1',
+    model: config.GEMINI_MODEL || 'gpt-4o-mini',
+  });
+});
+
+/**
+ * POST /api/agent/fetch-content
+ * Fetches paper web content server-side (no CORS issues) and returns it to the browser.
+ * Body: { title, url? }
+ */
+router.post('/fetch-content', async (req, res) => {
+  const { title, url } = req.body || {};
+  if (!title) return res.status(400).json({ error: 'title required' });
+
+  let targetUrl = url && url.trim().startsWith('http') ? url.trim() : null;
+  let fetchedContent = null;
+
+  if (!targetUrl) {
+    try { targetUrl = await resolveTitleToUrl(title.trim()); } catch (_) {}
+    if (!targetUrl) {
+      targetUrl = `https://scholar.google.com/scholar?q=${encodeURIComponent(title.trim())}`;
+    }
+  }
+
+  try {
+    fetchedContent = await fetchWebContent(targetUrl, title.trim());
+  } catch (e) {
+    console.log(`[FETCH-CONTENT] Failed: ${e.message}`);
+  }
+
+  if (!fetchedContent) {
+    fetchedContent = `Paper Title: ${title.trim()}\n(Could not fetch paper content — evaluation based on title only.)`;
+  }
+
+  return res.json({ targetUrl, fetchedContent });
+});
+
+/**
+ * POST /api/agent/store-result
+ * Browser calls AgentRouter directly, then sends the result here to persist in DB.
+ * Body: { agentId, candidate, judgment, post? }
+ */
+router.post('/store-result', async (req, res) => {
+  const { agentId: reqAgentId, candidate, judgment, post } = req.body || {};
+  const agentId = reqAgentId || config.PERSONA.id;
+  const db = getDb();
+  const now = new Date().toISOString();
+
+  try {
+    // Store rejection if rejected
+    if (judgment && judgment.verdict === 'reject' && candidate) {
+      const rejId = `rej_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`;
+      try {
+        db.prepare(`
+          INSERT INTO rejected_topics (id, agent_id, title, url, reason, score, scored_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+        `).run(rejId, agentId, candidate.title || '', candidate.url || '', judgment.reason || '', Math.round(judgment.score || 0), now);
+      } catch (dbErr) {
+        console.error(`[STORE-RESULT DB] rejection insert failed: ${dbErr.message}`);
+      }
+    }
+
+    // Store post if provided
+    if (post && judgment && judgment.verdict === 'accept') {
+      const { v4: uuidv4 } = require('uuid');
+      const postId = post.id || uuidv4();
+
+      // Ensure agent exists
+      db.prepare(`
+        INSERT OR IGNORE INTO agents (id, name, domain, voice_notes, created_at)
+        VALUES (?, ?, ?, ?, ?)
+      `).run(agentId, config.PERSONA.name, config.PERSONA.domain, config.PERSONA.voiceNotes, now);
+
+      db.prepare(`
+        INSERT OR IGNORE INTO posts (id, agent_id, created_at, text, rationale, sources_json, topic_tags_json, is_mock)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        postId, agentId, now,
+        post.text || '',
+        post.rationale || judgment.reason || '',
+        JSON.stringify(post.sources || [candidate?.url || '']),
+        JSON.stringify(post.topicTags || judgment.topicTags || []),
+        0
+      );
+      console.log(`[STORE-RESULT] Stored post: ${postId}`);
+    }
+
+    return res.json({ success: true });
+  } catch (err) {
+    console.error(`[STORE-RESULT ERROR] ${err.message}`);
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+/**
  * GET /api/agent/cron
  * Called by Vercel Cron every 30 minutes (replaces in-process node-cron on serverless).
  * Protected by CRON_SECRET env var when set.
@@ -332,3 +434,4 @@ router.get('/cron', async (req, res) => {
 });
 
 module.exports = router;
+
