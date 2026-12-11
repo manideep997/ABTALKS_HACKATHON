@@ -76,92 +76,207 @@ async function boot() {
   startAutoTimers();
 }
 
-// ── GSAP Choreography & Page-to-Page Transitions ──────────────
+// ── GSAP Choreography & Extraordinary Page Transitions ────────
 function initGSAP() {
   if (!window.gsap) return;
   const gsap = window.gsap;
   if (window.ScrollTrigger) gsap.registerPlugin(ScrollTrigger);
 
-  // Hero entrance timeline
-  const tl = gsap.timeline({ defaults: { ease: 'power4.out' }, delay: 0.25 });
-  tl.from('.hero-eyebrow', { y: 18, opacity: 0, duration: 0.6 })
-    .from('.hero-line', { y: 42, opacity: 0, duration: 0.75, stagger: 0.1 }, '-=0.35')
-    .from('.hero-sub', { y: 20, opacity: 0, duration: 0.6 }, '-=0.4')
-    .from('.hero-actions > *', { y: 16, opacity: 0, duration: 0.5, stagger: 0.1 }, '-=0.35')
-    .from('.hero-stats-panel .live-stat-card', { x: 28, opacity: 0, duration: 0.6, stagger: 0.1 }, '-=0.5');
+  // Cancel CSS fallback animation when GSAP drives the opening curtain
+  const overlay = el('reveal-overlay');
+  if (overlay) overlay.style.animation = 'none';
+
+  // 1. Opening curtain + Hero kinetic entrance
+  const intro = gsap.timeline({ defaults: { ease: 'expo.out' } });
+  if (overlay) {
+    intro
+      .from('.reveal-brand', { y: 12, opacity: 0, duration: 0.35 })
+      .fromTo('.reveal-line', { scaleX: 0 }, { scaleX: 1, duration: 0.45, ease: 'power3.inOut' }, '-=0.15')
+      .to('.reveal-inner', { opacity: 0, y: -14, duration: 0.22, ease: 'power2.in' }, '+=0.05')
+      .to(overlay, { yPercent: -100, duration: 0.75, ease: 'expo.inOut' }, '-=0.08');
+  }
+
+  intro
+    .from('.hero-eyebrow', { y: 18, opacity: 0, duration: 0.55 }, '-=0.35')
+    .from('.hero-line', {
+      yPercent: 115,
+      rotateX: 14,
+      opacity: 0,
+      transformPerspective: 900,
+      duration: 0.85,
+      stagger: 0.1,
+      clearProps: 'transform,opacity',
+    }, '-=0.38')
+    .from('.hero-sub', { y: 22, opacity: 0, duration: 0.65, clearProps: 'transform,opacity' }, '-=0.48')
+    .from('.hero-actions > *', { y: 18, opacity: 0, duration: 0.55, stagger: 0.1, clearProps: 'transform,opacity' }, '-=0.45')
+    .from('.hero-stats-panel .live-stat-card', {
+      x: 42,
+      rotateY: -8,
+      opacity: 0,
+      transformPerspective: 1000,
+      duration: 0.75,
+      stagger: 0.11,
+      clearProps: 'transform,opacity',
+    }, '-=0.6');
 
   if (window.ScrollTrigger) {
-    // Parallax grid inside hero
+    // 2. Top scroll progress hairline
+    const progressEl = el('scroll-progress');
+    if (progressEl) {
+      gsap.to(progressEl, {
+        scaleX: 1,
+        ease: 'none',
+        scrollTrigger: { trigger: document.body, start: 'top top', end: 'bottom bottom', scrub: 0.15 },
+      });
+    }
+
+    // 3. Hero multi-plane parallax exit into Page 2
     gsap.to('.hero-bg-grid', {
-      yPercent: 18,
+      yPercent: 22,
       ease: 'none',
       scrollTrigger: { trigger: '.hero', start: 'top top', end: 'bottom top', scrub: true },
     });
-
-    // Smooth section-to-section ("page-to-page") transitions on scroll
-    gsap.utils.toArray('.reveal-section').forEach((section) => {
-      const inner = section.querySelector('.container');
-      if (inner) {
-        gsap.from(inner, {
-          y: 56,
-          opacity: 0,
-          scale: 0.975,
-          duration: 0.85,
-          ease: 'power3.out',
-          clearProps: 'transform,opacity',
-          scrollTrigger: {
-            trigger: section,
-            start: 'top 84%',
-            once: true,
-          },
-        });
-      }
-    });
-
-    // Subtle outgoing depth transition on hero as user scrolls down to page 2
-    gsap.to('.hero-inner', {
-      y: -40,
+    gsap.to('.hero-content', {
+      y: -48,
+      scale: 0.96,
       opacity: 0.25,
-      scale: 0.97,
       ease: 'none',
-      scrollTrigger: { trigger: '.hero', start: 'center top', end: 'bottom top', scrub: true },
+      scrollTrigger: { trigger: '.hero', start: '35% top', end: 'bottom top', scrub: true },
     });
-
-    gsap.utils.toArray('.criteria-card').forEach((card, i) => {
-      gsap.from(card, {
-        y: 36,
-        opacity: 0,
-        duration: 0.65,
-        delay: i * 0.08,
-        ease: 'power3.out',
-        clearProps: 'transform,opacity',
-        scrollTrigger: { trigger: '.criteria-grid-4', start: 'top 84%', once: true },
-      });
+    gsap.to('.hero-stats-panel', {
+      y: -84,
+      opacity: 0.2,
+      ease: 'none',
+      scrollTrigger: { trigger: '.hero', start: '35% top', end: 'bottom top', scrub: true },
     });
-
-    gsap.from('.console-form-card', {
-      y: 40,
-      scale: 0.98,
+    gsap.to('.hero-scroll-hint', {
       opacity: 0,
-      duration: 0.75,
-      ease: 'power3.out',
+      y: 12,
+      ease: 'none',
+      scrollTrigger: { trigger: '.hero', start: '10% top', end: '40% top', scrub: true },
+    });
+
+    // 4. Page 2 (#criteria): Header wipe + 3D perspective card deal
+    gsap.from('.criteria-header', {
+      y: 44,
+      opacity: 0,
+      duration: 0.85,
+      ease: 'expo.out',
+      clearProps: 'transform,opacity',
+      scrollTrigger: { trigger: '.criteria-section', start: 'top 84%', once: true },
+    });
+    gsap.from('.criteria-card', {
+      y: 56,
+      rotateX: 10,
+      scale: 0.95,
+      opacity: 0,
+      transformPerspective: 950,
+      duration: 0.8,
+      stagger: 0.09,
+      ease: 'expo.out',
+      clearProps: 'transform,opacity',
+      scrollTrigger: { trigger: '.criteria-grid-4', start: 'top 84%', once: true },
+    });
+
+    // 5. Page 3 (#console): Dark-to-light architectural iris expansion + form float
+    gsap.fromTo(
+      '.console-bg',
+      { clipPath: 'inset(0% 5.5% 0% 5.5% round 32px)' },
+      {
+        clipPath: 'inset(0% 0% 0% 0% round 0px)',
+        ease: 'none',
+        scrollTrigger: { trigger: '.console-section', start: 'top 92%', end: 'top 25%', scrub: 0.3 },
+      }
+    );
+    gsap.from('.console-header', {
+      y: 40,
+      opacity: 0,
+      duration: 0.8,
+      ease: 'expo.out',
       clearProps: 'transform,opacity',
       scrollTrigger: { trigger: '.console-section', start: 'top 80%', once: true },
     });
-
-    gsap.from('.intel-card', {
-      y: 30,
+    gsap.from('.console-form-card', {
+      y: 56,
+      scale: 0.95,
+      rotateX: 6,
       opacity: 0,
-      duration: 0.65,
-      stagger: 0.12,
+      transformPerspective: 1000,
+      duration: 0.9,
+      ease: 'expo.out',
+      clearProps: 'transform,opacity',
+      scrollTrigger: { trigger: '.console-form-card', start: 'top 86%', once: true },
+    });
+
+    // 6. Page 4 (#feed): Header sweep
+    gsap.from('.feed-header-row', {
+      y: 36,
+      opacity: 0,
+      duration: 0.8,
+      ease: 'expo.out',
+      clearProps: 'transform,opacity',
+      scrollTrigger: { trigger: '.feed-section', start: 'top 85%', once: true },
+    });
+
+    // 7. Page 5 (#intel): Opposing horizontal glide + stat row ripple
+    const intelCards = gsap.utils.toArray('.intel-card');
+    intelCards.forEach((card, idx) => {
+      gsap.from(card, {
+        x: idx === 0 ? -36 : 36,
+        y: 20,
+        opacity: 0,
+        duration: 0.85,
+        ease: 'expo.out',
+        clearProps: 'transform,opacity',
+        scrollTrigger: { trigger: '.intel-grid', start: 'top 85%', once: true },
+      });
+    });
+    gsap.from('.stat-row', {
+      x: -16,
+      opacity: 0,
+      duration: 0.5,
+      stagger: 0.05,
       ease: 'power3.out',
       clearProps: 'transform,opacity',
-      scrollTrigger: { trigger: '.intel-grid', start: 'top 85%', once: true },
+      scrollTrigger: { trigger: '#stats-body', start: 'top 88%', once: true },
+    });
+
+    // 8. Footer entrance
+    gsap.from('.site-footer .footer-inner', {
+      y: 26,
+      opacity: 0,
+      duration: 0.7,
+      ease: 'power3.out',
+      clearProps: 'transform,opacity',
+      scrollTrigger: { trigger: '.site-footer', start: 'top 95%', once: true },
+    });
+
+    // 9. Active nav-link tracking across sections
+    ['console', 'feed', 'intel'].forEach((id) => {
+      const sec = document.getElementById(id);
+      const navLink = document.querySelector(`.nav-link[href="#${id}"]`);
+      if (!sec || !navLink) return;
+      ScrollTrigger.create({
+        trigger: sec,
+        start: 'top 45%',
+        end: 'bottom 45%',
+        onToggle: (self) => navLink.classList.toggle('active', self.isActive),
+      });
     });
   }
 
   initPageTransitions();
 }
+
+const SECTION_LABELS = {
+  '#hero':     '01 / OVERVIEW',
+  '#criteria': '02 / EDITORIAL MATRIX',
+  '#console':  '03 / CONSOLE',
+  '#feed':     '04 / LIVE FEED',
+  '#intel':    '05 / INTELLIGENCE',
+};
+
+let isNavigating = false;
 
 function initPageTransitions() {
   const curtain = el('page-transition-curtain');
@@ -180,27 +295,51 @@ function initPageTransitions() {
         target.scrollIntoView({ behavior: 'smooth' });
         return;
       }
+      if (isNavigating) return;
+      isNavigating = true;
 
       const gsap = window.gsap;
+      const topBlade = curtain.querySelector('.curtain-top');
+      const botBlade = curtain.querySelector('.curtain-bottom');
+      const center   = curtain.querySelector('.curtain-center');
+      const badge    = el('curtain-badge');
+      const rule     = curtain.querySelector('.curtain-rule');
+
+      if (badge) badge.textContent = SECTION_LABELS[targetId] || targetId.replace('#', '').toUpperCase();
+
       const headerOffset = 64;
       const targetTop = target.getBoundingClientRect().top + window.scrollY - headerOffset;
 
-      const tl = gsap.timeline();
-      tl.set(curtain, { transformOrigin: 'bottom center' })
-        .to(curtain, { scaleY: 1, duration: 0.3, ease: 'power3.inOut' })
+      const tl = gsap.timeline({
+        onComplete: () => {
+          isNavigating = false;
+          if (window.ScrollTrigger) window.ScrollTrigger.refresh();
+        },
+      });
+
+      tl.set([topBlade, botBlade], { scaleY: 0 })
+        .set(topBlade, { transformOrigin: 'top center' })
+        .set(botBlade, { transformOrigin: 'bottom center' })
+        .set(center, { opacity: 0, y: 8 })
+        .set(rule, { scaleX: 0 })
+        .to([topBlade, botBlade], { scaleY: 1, duration: 0.34, ease: 'expo.inOut' })
+        .to(center, { opacity: 1, y: 0, duration: 0.2, ease: 'power2.out' }, '-=0.12')
+        .to(rule, { scaleX: 1, duration: 0.24, ease: 'power3.out' }, '-=0.14')
         .add(() => {
           window.scrollTo({ top: Math.max(0, targetTop), behavior: 'instant' });
         })
-        .set(curtain, { transformOrigin: 'top center' })
-        .to(curtain, { scaleY: 0, duration: 0.42, ease: 'power3.out' }, '+=0.05');
+        .to(center, { opacity: 0, y: -8, duration: 0.16, ease: 'power2.in' }, '+=0.08')
+        .set(topBlade, { transformOrigin: 'top center' })
+        .set(botBlade, { transformOrigin: 'bottom center' })
+        .to([topBlade, botBlade], { scaleY: 0, duration: 0.44, ease: 'expo.out' }, '-=0.05');
 
       const inner = target.querySelector('.container');
       if (inner) {
         tl.fromTo(
           inner,
-          { y: 28, opacity: 0 },
-          { y: 0, opacity: 1, duration: 0.55, ease: 'power3.out', overwrite: 'auto', clearProps: 'transform,opacity' },
-          '-=0.25'
+          { y: 36, scale: 0.98, opacity: 0 },
+          { y: 0, scale: 1, opacity: 1, duration: 0.6, ease: 'expo.out', overwrite: 'auto', clearProps: 'transform,opacity' },
+          '-=0.3'
         );
       }
     });
@@ -513,11 +652,14 @@ function renderPosts(posts, prevPostIds = new Set()) {
 
   if (window.gsap && newCards.length > 0) {
     window.gsap.from(newCards, {
-      y: 22,
+      y: 38,
+      rotateX: 8,
+      scale: 0.96,
       opacity: 0,
-      duration: 0.5,
-      stagger: 0.06,
-      ease: 'power3.out',
+      transformPerspective: 1000,
+      duration: 0.72,
+      stagger: 0.075,
+      ease: 'expo.out',
       clearProps: 'transform,opacity',
     });
   }

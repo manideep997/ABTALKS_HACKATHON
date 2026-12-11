@@ -22,10 +22,25 @@
   <div class="ambient-glow" aria-hidden="true"></div>
 
   <!-- ░░ REVEAL OVERLAY ░░ -->
-  <div id="reveal-overlay" aria-hidden="true"></div>
+  <div id="reveal-overlay" aria-hidden="true">
+    <div class="reveal-inner">
+      <div class="reveal-brand">
+        <svg width="16" height="16" viewBox="0 0 18 18" fill="none"><polygon points="9,1 17,17 1,17" fill="currentColor"/></svg>
+        <span>SABLE // INTELLIGENCE</span>
+      </div>
+      <div class="reveal-line"></div>
+    </div>
+  </div>
 
-  <!-- ░░ PAGE TRANSITION CURTAIN ░░ -->
-  <div id="page-transition-curtain" aria-hidden="true"></div>
+  <!-- ░░ PAGE TRANSITION DUAL-SHUTTER CURTAIN ░░ -->
+  <div id="page-transition-curtain" aria-hidden="true">
+    <div class="curtain-blade curtain-top"></div>
+    <div class="curtain-blade curtain-bottom"></div>
+    <div class="curtain-center">
+      <span class="curtain-badge" id="curtain-badge">SABLE</span>
+      <div class="curtain-rule"></div>
+    </div>
+  </div>
 
   <!-- ░░ CURSOR ░░ -->
   <div id="cursor" aria-hidden="true"></div>
@@ -33,6 +48,7 @@
 
   <!-- ░░ HEADER ░░ -->
   <header class="site-header" id="site-header">
+    <div id="scroll-progress" aria-hidden="true"></div>
     <div class="container header-inner">
       <div class="logo">
         <div class="logo-icon">
