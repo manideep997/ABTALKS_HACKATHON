@@ -184,16 +184,28 @@ router.get('/state', (req, res) => {
 
 /**
  * POST /api/agent/tick
- * Manually triggers one autonomous pipeline cycle.
+ * Triggers one autonomous pipeline cycle with cooldown guard to avoid burning tokens.
+ * Pass ?force=true (manual Scan Now button) to bypass the 5-minute auto cooldown (still keeps 30s burst guard).
  */
 router.post('/tick', async (req, res) => {
   const agentId = req.query.agentId || (req.body || {}).agentId || config.PERSONA.id;
+  const force = req.query.force === 'true' || (req.body || {}).force === true;
   const state = getSchedulerState();
   const db = getDb();
 
   if (state.isCycleRunning) {
     console.log('[API] /tick request rejected: cycle already running.');
     return res.json({ status: 'skipped', reason: 'cycle_already_in_progress', snapshot: getAgentSnapshot(db, agentId) });
+  }
+
+  if (state.lastCycleAt) {
+    const elapsedMs = Date.now() - new Date(state.lastCycleAt).getTime();
+    const cooldownMs = force ? 30_000 : 5 * 60_000;
+    if (elapsedMs >= 0 && elapsedMs < cooldownMs) {
+      const waitSec = Math.ceil((cooldownMs - elapsedMs) / 1000);
+      console.log(`[API] /tick skipped due to cooldown (${waitSec}s remaining, force=${force}).`);
+      return res.json({ status: 'skipped', reason: 'cooldown_active', retryAfterSec: waitSec, snapshot: getAgentSnapshot(db, agentId) });
+    }
   }
 
   try {

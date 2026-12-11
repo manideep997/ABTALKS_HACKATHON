@@ -55,7 +55,7 @@ async function generatePost(candidate, rollingMemory = [], agentId = 'sable') {
       : 'No recent posts yet.';
 
     const extraContext = candidate.fetchedContent && candidate.fetchedContent.trim()
-      ? `\nFull Extracted Content / Abstract:\n${candidate.fetchedContent.trim().substring(0, 1600)}`
+      ? `\nFull Extracted Content / Abstract:\n${candidate.fetchedContent.trim().substring(0, 1000)}`
       : '';
 
     const promptText = `
@@ -132,7 +132,7 @@ ${memoryText}
                   { role: 'user', content: promptText },
                 ],
                 temperature: 0.7,
-                max_tokens: 1024,
+                max_tokens: 550,
               });
               if (!completion?.choices?.length) {
                 throw new Error(`OpenRouter returned no choices for ${modelName}`);

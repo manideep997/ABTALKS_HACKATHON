@@ -10,8 +10,8 @@
 ═══════════════════════════════════════════════════════════════ */
 
 const API_BASE         = '';
-const POLL_MS          = 20_000;
-const AUTO_SCAN_SECS   = 45;
+const POLL_MS          = 120_000;
+const AUTO_SCAN_SECS   = 1800; // 30 minutes (max 2 auto-scans/hr)
 const STORAGE_KEY      = 'sable_agent_id_v2';
 const CACHE_PREFIX     = 'sable_cache_v1_';
 const PERSONA          = { name: 'Sable', domain: 'AI Security' };
@@ -528,12 +528,12 @@ function applySnapshot(snap, notifyNew = false) {
 // ── Live Autonomous Scan ──────────────────────────────────────
 async function triggerInitialScanIfEmpty() {
   if (!agentId || isScanning) return;
-  if (currentState.posts.length === 0 || currentState.rejections.length === 0) {
-    await runLiveScan(true);
+  if (currentState.posts.length === 0) {
+    await runLiveScan(true, false);
   }
 }
 
-async function runLiveScan(silent = false) {
+async function runLiveScan(silent = false, force = true) {
   if (!agentId || isScanning) return;
   isScanning = true;
   countdownSecs = AUTO_SCAN_SECS;
@@ -549,7 +549,7 @@ async function runLiveScan(silent = false) {
   setRefreshSpin(true);
 
   try {
-    const resp = await post(`/api/agent/tick?agentId=${encodeURIComponent(agentId)}`, {});
+    const resp = await post(`/api/agent/tick?agentId=${encodeURIComponent(agentId)}${force ? '&force=true' : ''}`, {});
     if (resp && resp.snapshot) {
       applySnapshot(resp.snapshot, !silent);
       el('last-updated').textContent = 'Updated ' + nowTime();
@@ -559,7 +559,9 @@ async function runLiveScan(silent = false) {
 
     const result = resp?.outcome?.result;
     if (!silent) {
-      if (result === 'posted') {
+      if (resp?.reason === 'cooldown_active') {
+        showToast('Scan Cooldown Active', `Rate-limit protection active — try again in ${resp.retryAfterSec || 30}s.`);
+      } else if (result === 'posted') {
         showToast('Live Scan Complete', 'Published a new verified AI security analysis and logged rejections.');
       } else if (result === 'rejected_all') {
         showToast('Live Scan Complete', 'All scanned papers scored below 6.0/10 — added to rejection log.', true);
@@ -596,12 +598,12 @@ function startAutoTimers() {
     }
   }, POLL_MS);
 
-  // Auto-scan countdown every 1s (triggers a real discovery+judgment cycle every 45s when tab is active)
+  // Auto-scan countdown every 1s (triggers a discovery+judgment cycle every 30m when tab is active)
   countdownTimer = setInterval(() => {
     if (document.hidden || isScanning) return;
     countdownSecs -= 1;
     if (countdownSecs <= 0) {
-      runLiveScan(false);
+      runLiveScan(false, false);
     } else {
       updateCountdownLabel();
     }
@@ -611,7 +613,13 @@ function startAutoTimers() {
 function updateCountdownLabel() {
   const badge = el('scan-countdown');
   if (!badge) return;
-  badge.textContent = isScanning ? 'Scanning arXiv & HN…' : `Auto-scan: ${countdownSecs}s`;
+  if (isScanning) {
+    badge.textContent = 'Scanning sources…';
+    return;
+  }
+  const mins = Math.floor(countdownSecs / 60);
+  const secs = countdownSecs % 60;
+  badge.textContent = mins > 0 ? `Auto-scan: ${mins}m ${secs}s` : `Auto-scan: ${secs}s`;
 }
 
 // ── Renderers ─────────────────────────────────────────────────
@@ -1059,8 +1067,8 @@ function initMagnetic() {
 function wireEvents() {
   el('btn-refresh').addEventListener('click', () => syncState(true));
   el('btn-refresh-feed').addEventListener('click', () => syncState(true));
-  el('btn-refresh-empty').addEventListener('click', () => runLiveScan(false));
-  if (el('btn-scan-now')) el('btn-scan-now').addEventListener('click', () => runLiveScan(false));
+  el('btn-refresh-empty').addEventListener('click', () => runLiveScan(false, true));
+  if (el('btn-scan-now')) el('btn-scan-now').addEventListener('click', () => runLiveScan(false, true));
 
   el('btn-stats-refresh').addEventListener('click', async () => {
     el('btn-stats-refresh').classList.add('spinning');

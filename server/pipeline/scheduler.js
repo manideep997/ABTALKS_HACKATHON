@@ -60,10 +60,11 @@ async function runCycle(agentId = 'sable') {
       return { success: true, result: 'skipped_no_candidates' };
     }
 
-    // 2. Enrich top batch with real full-text/abstracts/READMEs before editorial judgment
-    const batch = candidates.slice(0, 6);
+    // 2. Enrich top 3 candidates with full-text/READMEs only when snippet is short (< 280 chars)
+    const batch = candidates.slice(0, 3);
     await Promise.allSettled(
       batch.map(async (c) => {
+        if (c.snippet && c.snippet.trim().length >= 280) return;
         try {
           const content = await Promise.race([
             fetchWebContent(c.url, c.title),

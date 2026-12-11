@@ -24,8 +24,8 @@ function createFingerprint(title) {
 async function fetchHackerNews() {
   try {
     const queries = [
-      'https://hn.algolia.com/api/v1/search?query=prompt+injection+LLM+security&tags=story&hitsPerPage=8',
-      'https://hn.algolia.com/api/v1/search?query=jailbreak+LLM&tags=story&hitsPerPage=8',
+      'https://hn.algolia.com/api/v1/search?query=prompt+injection+LLM+security&tags=story&hitsPerPage=5',
+      'https://hn.algolia.com/api/v1/search?query=jailbreak+LLM&tags=story&hitsPerPage=5',
     ];
     const responses = await Promise.all(queries.map(u => axios.get(u, { timeout: 7000 })));
     const seenIds = new Set();
@@ -61,7 +61,7 @@ async function fetchHackerNews() {
  */
 async function fetchArXiv() {
   try {
-    const url = 'https://export.arxiv.org/api/query?search_query=cat:cs.CR+AND+(LLM+OR+language+model+OR+prompt+injection+OR+jailbreak+OR+adversarial)&sortBy=submittedDate&sortOrder=descending&max_results=15';
+    const url = 'https://export.arxiv.org/api/query?search_query=cat:cs.CR+AND+(LLM+OR+language+model+OR+prompt+injection+OR+jailbreak+OR+adversarial)&sortBy=submittedDate&sortOrder=descending&max_results=8';
     const response = await axios.get(url, { timeout: 9000 });
     const xml = response.data || '';
 
@@ -230,32 +230,46 @@ async function fetchSecurityBlogs() {
   }
 }
 
+// Cache raw external discovery results for 10 minutes to minimize external API calls
+let rawDiscoveryCache = { fetchedAt: 0, candidates: [] };
+const DISCOVERY_CACHE_TTL_MS = 10 * 60 * 1000;
+
 /**
  * Discover fresh candidate topics across 6 live sources and deduplicate via 72h sliding window.
  */
 async function discover(agentId = 'sable') {
-  console.log(`[DISCOVERY] Fetching live candidates across 6 sources for agent "${agentId}"...`);
+  let rawCandidates;
+  if (Date.now() - rawDiscoveryCache.fetchedAt < DISCOVERY_CACHE_TTL_MS && rawDiscoveryCache.candidates.length > 0) {
+    console.log(`[DISCOVERY] Using cached feed candidates (${rawDiscoveryCache.candidates.length} items, age ${Math.round((Date.now() - rawDiscoveryCache.fetchedAt) / 1000)}s).`);
+    rawCandidates = rawDiscoveryCache.candidates;
+  } else {
+    console.log(`[DISCOVERY] Fetching live candidates across 6 sources for agent "${agentId}"...`);
 
-  const [arxivTopics, hnTopics, ghsaTopics, ghRepos, nvdCves, blogTopics] = await Promise.all([
-    fetchArXiv(),
-    fetchHackerNews(),
-    fetchGitHubAdvisories(),
-    fetchGitHubSecurityRepos(),
-    fetchNvdCves(),
-    fetchSecurityBlogs(),
-  ]);
+    const [arxivTopics, hnTopics, ghsaTopics, ghRepos, nvdCves, blogTopics] = await Promise.all([
+      fetchArXiv(),
+      fetchHackerNews(),
+      fetchGitHubAdvisories(),
+      fetchGitHubSecurityRepos(),
+      fetchNvdCves(),
+      fetchSecurityBlogs(),
+    ]);
 
-  console.log(
-    `[DISCOVERY] Raw counts — arXiv:${arxivTopics.length} HN:${hnTopics.length} GHSA:${ghsaTopics.length} GitHub:${ghRepos.length} NVD:${nvdCves.length} Blogs:${blogTopics.length}`
-  );
+    console.log(
+      `[DISCOVERY] Raw counts — arXiv:${arxivTopics.length} HN:${hnTopics.length} GHSA:${ghsaTopics.length} GitHub:${ghRepos.length} NVD:${nvdCves.length} Blogs:${blogTopics.length}`
+    );
 
-  // Interleave across all active sources so every batch mixes papers, advisories, PoCs & news
-  const streams = [arxivTopics, ghsaTopics, nvdCves, ghRepos, hnTopics, blogTopics];
-  const rawCandidates = [];
-  const maxLen = Math.max(...streams.map(s => s.length), 0);
-  for (let i = 0; i < maxLen; i++) {
-    for (const s of streams) {
-      if (i < s.length) rawCandidates.push(s[i]);
+    // Interleave across all active sources so every batch mixes papers, advisories, PoCs & news
+    const streams = [arxivTopics, ghsaTopics, nvdCves, ghRepos, hnTopics, blogTopics];
+    rawCandidates = [];
+    const maxLen = Math.max(...streams.map(s => s.length), 0);
+    for (let i = 0; i < maxLen; i++) {
+      for (const s of streams) {
+        if (i < s.length) rawCandidates.push(s[i]);
+      }
+    }
+
+    if (rawCandidates.length > 0) {
+      rawDiscoveryCache = { fetchedAt: Date.now(), candidates: rawCandidates };
     }
   }
 

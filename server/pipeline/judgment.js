@@ -90,7 +90,7 @@ async function judgeCandidates(candidates = [], agentId = 'sable') {
     const candidateSummaryList = candidates.map((c, i) => {
       let entry = `[Candidate #${i}]\nTitle: "${c.title}"\nSource: ${c.source}`;
       if (c.fetchedContent && c.fetchedContent.trim()) {
-        entry += `\nContent:\n${c.fetchedContent.trim().substring(0, 1400)}`;
+        entry += `\nContent:\n${c.fetchedContent.trim().substring(0, 900)}`;
         if (c.snippet && c.snippet.trim() && !c.fetchedContent.includes(c.snippet.trim().slice(0, 40))) {
           entry += `\nSnippet: "${c.snippet.trim()}"`;
         }
@@ -167,7 +167,7 @@ async function judgeCandidates(candidates = [], agentId = 'sable') {
                 ],
                 temperature: 0,
                 seed: 42,
-                max_tokens: 1500,
+                max_tokens: 800,
               });
               if (!completion?.choices?.length) {
                 throw new Error(`OpenRouter returned no choices for ${modelName}`);
