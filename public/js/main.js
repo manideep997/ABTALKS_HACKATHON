@@ -14,6 +14,8 @@ const POLL_MS          = 120_000;
 const AUTO_SCAN_SECS   = 1800; // 30 minutes (max 2 auto-scans/hr)
 const STORAGE_KEY      = 'sable_agent_id_v2';
 const CACHE_PREFIX     = 'sable_cache_v1_';
+const STACK_KEY        = 'sable_user_stack_v1';
+const BOOKMARKS_KEY    = 'sable_bookmarks_v1';
 const PERSONA          = { name: 'Sable', domain: 'AI Security' };
 
 const CRITERIA_META = [
@@ -30,11 +32,30 @@ let countdownSecs  = AUTO_SCAN_SECS;
 let isRefreshing   = false;
 let isScanning     = false;
 
-let currentState = {  
+let feedFilter     = 'all';
+let feedSearch     = '';
+let feedSort       = 'newest';
+let userStack      = new Set(loadJsonArray(STACK_KEY));
+let bookmarkedIds  = new Set(loadJsonArray(BOOKMARKS_KEY));
+
+let currentState = {
   posts: [],
   rejections: [],
+  traces: [],
+  analytics: {},
   stats: { total_posts: 0, real_llm_posts: 0, total_rejected: 0, scheduler_status: 'running' },
 };
+
+function loadJsonArray(key) {
+  try {
+    const arr = JSON.parse(localStorage.getItem(key) || '[]');
+    return Array.isArray(arr) ? arr : [];
+  } catch { return []; }
+}
+
+function saveJsonArray(key, set) {
+  try { localStorage.setItem(key, JSON.stringify(Array.from(set))); } catch {}
+}
 
 // ── Boot ──────────────────────────────────────────────────────
 async function boot() {
@@ -616,36 +637,41 @@ function applySnapshot(snap, notifyNew = false) {
   saveLocalCache(mergedPosts, mergedRejections);
 
   const serverStats = snap.stats || {};
+  const totalPosts = Math.max(serverStats.total_posts || 0, mergedPosts.length);
+  const totalRejected = Math.max(serverStats.total_rejected || 0, mergedRejections.length);
+  const totalEval = totalPosts + totalRejected;
+  const computedAccept = totalEval > 0 ? Math.round((totalPosts / totalEval) * 100) : 0;
+
   const stats = {
-    total_posts: Math.max(serverStats.total_posts || 0, mergedPosts.length),
+    total_posts: totalPosts,
     real_llm_posts: Math.max(serverStats.real_llm_posts || 0, mergedPosts.filter(p => !p.isMock).length),
-    total_rejected: Math.max(serverStats.total_rejected || 0, mergedRejections.length),
+    total_rejected: totalRejected,
     scheduler_status: serverStats.scheduler_status || 'running',
     last_cycle_at: serverStats.last_cycle_at || currentState.stats.last_cycle_at || null,
     is_cycle_running: Boolean(serverStats.is_cycle_running),
+    analyzed_24h: Math.max(serverStats.analyzed_24h || 0, mergedPosts.length + mergedRejections.length),
+    acceptance_rate: serverStats.acceptance_rate ?? computedAccept,
+    tokens_total: serverStats.tokens_total || currentState.stats.tokens_total || 0,
+    cost_usd: serverStats.cost_usd || currentState.stats.cost_usd || 0,
   };
+
+  const traces = Array.isArray(snap.traces) && snap.traces.length ? snap.traces : (currentState.traces || []);
+  const analytics = snap.analytics || currentState.analytics || {};
 
   const newPosts = mergedPosts.filter(p => !prevPostIds.has(p.id));
   const newRejs = mergedRejections.filter(r => !prevRejKeys.has((r.title || r.id || '').toLowerCase()));
 
-  currentState = { posts: mergedPosts, rejections: mergedRejections, stats };
+  currentState = { posts: mergedPosts, rejections: mergedRejections, traces, analytics, stats };
 
-  // Render feed
-  if (mergedPosts.length === 0) {
-    setFeedState('empty');
-  } else {
-    const prevCount = el('feed-posts').children.length;
-    if (newPosts.length > 0 || prevCount !== mergedPosts.length) {
-      renderPosts(mergedPosts, prevPostIds);
-    }
-    setFeedState('posts');
-  }
+  // Render filtered/sorted feed
+  renderFilteredFeed(prevPostIds);
 
-  // Render stats
+  // Render hero spotlight, stats, rejections, execution trace, analytics & knowledge graph
+  renderHeroLatest(mergedPosts, stats);
   renderStats(stats);
-
-  // Render rejections (without hiding existing list on background polls!)
   renderRejections(mergedRejections, prevRejKeys);
+  renderTraces(traces);
+  renderAnalyticsAndGraph(mergedPosts, analytics);
 
   if (notifyNew && prevPostIds.size > 0 && newPosts.length > 0) {
     showToast('New Intelligence Published', `${newPosts.length} verified AI security post added to the live feed.`);
@@ -752,10 +778,88 @@ function updateCountdownLabel() {
 }
 
 // ── Renderers ─────────────────────────────────────────────────
+function matchesUserStack(post) {
+  if (!userStack.size) return false;
+  const postStacks = (post.stackMatches || []).map(s => s.toLowerCase());
+  const textBlob = `${post.title || ''} ${post.text || ''} ${(post.topicTags || []).join(' ')}`.toLowerCase();
+  for (const s of userStack) {
+    const sl = s.toLowerCase();
+    const token = sl.split('/')[0].trim();
+    if (postStacks.some(ps => ps.includes(token)) || textBlob.includes(token)) return true;
+  }
+  return false;
+}
+
+function renderFilteredFeed(prevPostIds = new Set()) {
+  const all = currentState.posts || [];
+  if (all.length === 0) {
+    setFeedState('empty');
+    return;
+  }
+
+  let list = all.filter(p => {
+    if (feedFilter === 'critical') {
+      if (!['critical', 'high'].includes((p.severity || '').toLowerCase())) return false;
+    } else if (feedFilter === 'stack') {
+      if (!matchesUserStack(p)) return false;
+    } else if (feedFilter === 'bookmarked') {
+      if (!bookmarkedIds.has(p.id)) return false;
+    }
+    if (feedSearch) {
+      const q = feedSearch.toLowerCase();
+      const hay = `${p.title || ''} ${p.text || ''} ${(p.topicTags || []).join(' ')} ${(p.owaspTags || []).join(' ')} ${(p.atlasTags || []).join(' ')} ${(p.stackMatches || []).join(' ')}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  if (feedSort === 'confidence') {
+    list = [...list].sort((a, b) => (b.confidence ?? 0.8) - (a.confidence ?? 0.8));
+  } else if (feedSort === 'grounding') {
+    list = [...list].sort((a, b) => (b.groundingScore ?? 85) - (a.groundingScore ?? 85));
+  } else {
+    list = [...list].sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
+  }
+
+  renderPosts(list, prevPostIds);
+  setFeedState('posts');
+}
+
+function renderHeroLatest(posts, stats) {
+  const titleEl = el('hero-latest-title');
+  const badgeEl = el('hero-latest-badge');
+  const cardEl  = el('hero-latest-card');
+  if (!titleEl || !badgeEl) return;
+
+  if (posts && posts.length > 0) {
+    const latest = posts[0];
+    const headline = latest.title || latest.text.slice(0, 95) + '…';
+    titleEl.textContent = headline;
+    const confPct = Math.round((latest.confidence ?? 0.85) * 100);
+    badgeEl.textContent = `${String(latest.severity || 'high').toUpperCase()} · ${confPct}%`;
+    if (cardEl) {
+      cardEl.style.cursor = 'pointer';
+      cardEl.onclick = () => openPostModal(latest);
+    }
+  } else {
+    titleEl.textContent = isScanning ? 'Scanning live security feeds…' : 'Ready to scan live feeds';
+    badgeEl.textContent = 'Standby';
+  }
+  animateCounter(el('hero-analyzed-24h'), stats.analyzed_24h ?? 0);
+  if (el('hero-acceptance-rate')) {
+    el('hero-acceptance-rate').textContent = `${stats.acceptance_rate ?? 0}% accept`;
+  }
+}
+
 function renderPosts(posts, prevPostIds = new Set()) {
   const grid = el('feed-posts');
   grid.innerHTML = '';
   const newCards = [];
+
+  if (posts.length === 0) {
+    grid.innerHTML = `<div class="empty-state" style="grid-column:1/-1;padding:48px 20px"><h3>No matching briefs</h3><p>Adjust your search query, filter chip, or Sable Fingerprint stack selection.</p></div>`;
+    return;
+  }
 
   posts.forEach((post) => {
     const card = document.createElement('article');
@@ -764,14 +868,32 @@ function renderPosts(posts, prevPostIds = new Set()) {
     const src  = (post.sources || [])[0] || null;
     const host = src ? (() => { try { return new URL(src).hostname.replace('www.', ''); } catch { return src; } })() : null;
     const tags = (post.topicTags || []).slice(0, 3);
+    const sev  = String(post.severity || 'high').toUpperCase();
+    const conf = Math.round((post.confidence ?? 0.85) * 100);
+    const ground = post.groundingScore ?? 85;
+    const owasp = (post.owaspTags || [])[0] || '';
+    const stackMatch = matchesUserStack(post);
+    const saved = bookmarkedIds.has(post.id);
+    const quote = (post.evidenceQuotes || [])[0] || '';
+
     card.innerHTML = `
       <div class="post-meta">
         <span class="post-time">${fmtDate(post.createdAt)}</span>
-        ${post.isMock ? '<span class="post-badge">Mock</span>' : '<span class="post-badge">Verified</span>'}
+        <span class="post-badge">${esc(sev)}</span>
+        <span class="post-badge">${conf}% CONF</span>
+        <span class="post-badge">${ground}% GRND</span>
+        ${stackMatch ? '<span class="post-badge" style="background:rgba(255,255,255,0.14);color:#fff">STACK MATCH</span>' : ''}
+        ${post.isMock ? '<span class="post-badge">Mock</span>' : ''}
+        <button class="bookmark-btn${saved ? ' saved' : ''}" title="Bookmark brief" aria-label="Bookmark">${saved ? '★' : '☆'}</button>
       </div>
+      ${post.title ? `<h3 class="post-title-head">${esc(post.title)}</h3>` : ''}
       <p class="post-text">${esc(post.text)}</p>
+      ${quote ? `<div class="post-evidence-snippet">“${esc(quote)}”</div>` : ''}
       <div class="post-footer">
-        <div class="post-tags">${tags.map(t => `<span class="tag">${esc(t)}</span>`).join('')}</div>
+        <div class="post-tags">
+          ${owasp ? `<span class="tag">${esc(owasp)}</span>` : ''}
+          ${tags.map(t => `<span class="tag">${esc(t)}</span>`).join('')}
+        </div>
         <div style="display:flex;align-items:center;gap:10px">
           ${src ? `<a class="post-source-link" href="${esc(src)}" target="_blank" rel="noopener" onclick="event.stopPropagation()">${esc(host)}</a>` : ''}
           <button class="read-more-btn">Read more</button>
@@ -782,6 +904,13 @@ function renderPosts(posts, prevPostIds = new Set()) {
     card.addEventListener('click', open);
     card.addEventListener('keydown', e => { if (e.key === 'Enter') open(); });
     card.querySelector('.read-more-btn').addEventListener('click', e => { e.stopPropagation(); open(); });
+    card.querySelector('.bookmark-btn').addEventListener('click', e => {
+      e.stopPropagation();
+      if (bookmarkedIds.has(post.id)) bookmarkedIds.delete(post.id);
+      else bookmarkedIds.add(post.id);
+      saveJsonArray(BOOKMARKS_KEY, bookmarkedIds);
+      renderFilteredFeed(new Set(currentState.posts.map(p => p.id)));
+    });
     grid.appendChild(card);
 
     if (!prevPostIds.has(post.id)) newCards.push(card);
@@ -811,15 +940,119 @@ function setFeedState(state) {
 }
 
 function renderStats(d) {
-  animateCounter(el('stat-total'),    d.total_posts    ?? 0);
-  animateCounter(el('stat-real'),     d.real_llm_posts ?? 0);
-  animateCounter(el('stat-rejected'), d.total_rejected ?? 0);
+  animateCounter(el('stat-total'),       d.total_posts    ?? 0);
+  animateCounter(el('stat-real'),        d.real_llm_posts ?? 0);
+  animateCounter(el('stat-rejected'),    d.total_rejected ?? 0);
+  animateCounter(el('stat-24h'),         d.analyzed_24h   ?? 0);
+  if (el('stat-accept-rate')) el('stat-accept-rate').textContent = `${d.acceptance_rate ?? 0}%`;
+  if (el('stat-tokens')) el('stat-tokens').textContent = `${(d.tokens_total || 0).toLocaleString()} tok ($${Number(d.cost_usd || 0).toFixed(4)})`;
   el('stat-scheduler').textContent  = isScanning || d.is_cycle_running ? '● scanning…' : (d.scheduler_status === 'running' ? '● running' : (d.scheduler_status || '—'));
   el('stat-last-cycle').textContent = d.last_cycle_at ? fmtDate(d.last_cycle_at) : '—';
 
   animateCounter(el('hero-stat-posts'),    d.total_posts    ?? 0);
   animateCounter(el('hero-stat-rejected'), d.total_rejected ?? 0);
   el('hero-scheduler-status').textContent = isScanning || d.is_cycle_running ? 'Scanning live sources…' : (d.scheduler_status === 'running' ? 'Scheduler: running' : (d.scheduler_status || '—'));
+}
+
+function renderTraces(traces) {
+  const box = el('trace-list');
+  if (!box) return;
+  if (!traces || traces.length === 0) {
+    box.innerHTML = '<p class="intel-muted">No execution traces recorded yet — click Scan Live Sources or Evaluate.</p>';
+    return;
+  }
+  box.innerHTML = traces.slice(0, 15).map(t => `
+    <div class="trace-row">
+      <span class="trace-step">${esc(t.step)}</span>
+      <span class="trace-detail">${esc(t.detail)}</span>
+      <span class="trace-meta">${t.duration_ms ? t.duration_ms + 'ms' : ''}${t.tokens_used ? ' · ' + t.tokens_used + 't' : ''}</span>
+    </div>
+  `).join('');
+}
+
+function renderAnalyticsAndGraph(posts, analytics) {
+  const barsBox = el('analytics-bars');
+  const svg = el('knowledge-svg');
+  if (!barsBox) return;
+
+  const srcCounts = analytics?.sourceCounts || {};
+  const owaspCounts = analytics?.owaspCounts || {};
+  const entries = [
+    ...Object.entries(srcCounts).map(([k, v]) => [`Source: ${k}`, v]),
+    ...Object.entries(owaspCounts).slice(0, 4).map(([k, v]) => [k, v]),
+  ];
+
+  if (entries.length === 0 && posts.length > 0) {
+    entries.push(['Published Briefs', posts.length]);
+  }
+
+  if (entries.length === 0) {
+    barsBox.innerHTML = '<p class="intel-muted" style="padding:0">Analytics will populate after the first evaluated batch.</p>';
+  } else {
+    const maxV = Math.max(...entries.map(e => e[1]), 1);
+    barsBox.innerHTML = entries.slice(0, 6).map(([label, val]) => `
+      <div class="abar-row">
+        <span class="abar-label" title="${esc(label)}">${esc(label)}</span>
+        <div class="abar-track"><div class="abar-fill" style="width:${Math.round((val / maxV) * 100)}%"></div></div>
+        <span class="abar-val">${val}</span>
+      </div>
+    `).join('');
+  }
+
+  if (!svg) return;
+  if (!posts || posts.length === 0) {
+    svg.innerHTML = '<text x="300" y="115" text-anchor="middle" fill="rgba(240,240,240,0.35)" font-family="monospace" font-size="11">Knowledge graph populates as briefs are published</text>';
+    return;
+  }
+
+  // Build crisp 3-column monochrome Security Knowledge Graph: Briefs -> OWASP/ATLAS -> Stack
+  const briefNodes = posts.slice(0, 4).map((p, i) => ({
+    id: `p_${i}`,
+    label: (p.title || p.text || 'Brief').slice(0, 22) + '…',
+    query: (p.title || p.text || '').split(' ').slice(0, 2).join(' '),
+    x: 110,
+    y: 35 + i * 50,
+    owasp: p.owaspTags || [],
+    stack: p.stackMatches || [],
+  }));
+
+  const threatSet = Array.from(new Set(briefNodes.flatMap(b => b.owasp.length ? b.owasp : ['AI Security']))).slice(0, 4);
+  const stackSet  = Array.from(new Set(briefNodes.flatMap(b => b.stack.length ? b.stack : ['LLM Systems']))).slice(0, 4);
+
+  const threatNodes = threatSet.map((t, i) => ({ id: `t_${i}`, label: t.slice(0, 20), query: t.split(':')[0], x: 300, y: 38 + i * 48, raw: t }));
+  const stackNodes  = stackSet.map((s, i) => ({ id: `s_${i}`, label: s.slice(0, 18), query: s.split('/')[0].trim(), x: 495, y: 38 + i * 48, raw: s }));
+
+  let lines = '';
+  briefNodes.forEach(b => {
+    const bThreats = b.owasp.length ? b.owasp : ['AI Security'];
+    const bStacks  = b.stack.length ? b.stack : ['LLM Systems'];
+    bThreats.forEach(t => {
+      const tn = threatNodes.find(x => x.raw === t);
+      if (tn) lines += `<line x1="${b.x + 65}" y1="${b.y}" x2="${tn.x - 62}" y2="${tn.y}" stroke="rgba(255,255,255,0.18)" stroke-width="1"/>`;
+      bStacks.forEach(s => {
+        const sn = stackNodes.find(x => x.raw === s);
+        if (tn && sn) lines += `<line x1="${tn.x + 62}" y1="${tn.y}" x2="${sn.x - 56}" y2="${sn.y}" stroke="rgba(255,255,255,0.12)" stroke-width="1"/>`;
+      });
+    });
+  });
+
+  const drawNodes = (arr, w) => arr.map(n => `
+    <g class="kg-node" data-q="${esc(n.query)}" style="cursor:pointer">
+      <rect x="${n.x - w / 2}" y="${n.y - 14}" width="${w}" height="28" rx="14" fill="rgba(255,255,255,0.06)" stroke="rgba(255,255,255,0.22)"/>
+      <text x="${n.x}" y="${n.y + 4}" text-anchor="middle" fill="#f0f0f0" font-family="monospace" font-size="9.5">${esc(n.label)}</text>
+    </g>
+  `).join('');
+
+  svg.innerHTML = lines + drawNodes(briefNodes, 134) + drawNodes(threatNodes, 126) + drawNodes(stackNodes, 114);
+  svg.querySelectorAll('.kg-node').forEach(g => {
+    g.addEventListener('click', () => {
+      const q = g.getAttribute('data-q') || '';
+      if (el('feed-search')) el('feed-search').value = q;
+      feedSearch = q;
+      renderFilteredFeed(new Set(currentState.posts.map(p => p.id)));
+      document.getElementById('feed')?.scrollIntoView({ behavior: 'smooth' });
+    });
+  });
 }
 
 function animateCounter(elRef, target) {
@@ -939,13 +1172,19 @@ async function runSimulation() {
     }
 
     renderSimResult({
-      verdict:     data.verdict,
-      score:       data.score,
-      criteria:    data.criteria || null,
-      reason:      data.reason || 'No reason returned.',
-      topicTags:   data.topicTags || [],
-      resolvedUrl: data.resolvedUrl || url || '',
-      post:        data.post || null,
+      verdict:            data.verdict,
+      score:              data.score,
+      severity:           data.severity,
+      confidence:         data.confidence,
+      noveltyScore:       data.noveltyScore,
+      owaspTags:          data.owaspTags || [],
+      atlasTags:          data.atlasTags || [],
+      evidenceQuotes:     data.evidenceQuotes || [],
+      criteria:           data.criteria || null,
+      reason:             data.reason || 'No reason returned.',
+      topicTags:          data.topicTags || [],
+      resolvedUrl:        data.resolvedUrl || url || '',
+      post:               data.post || null,
     }, data.resolvedUrl || url || '');
 
     if (data.snapshot) {
@@ -987,6 +1226,18 @@ function renderSimResult(data, fallbackUrl) {
   const verdictWord = verdict === 'accept' ? 'ACCEPTED' : 'REJECTED';
   vtxt.textContent = verdictWord;
   scrambleText(vtxt, verdictWord, 480);
+
+  const metaBox = el('sim-meta-badges');
+  if (metaBox) {
+    const badges = [
+      data.severity ? `SEV: ${String(data.severity).toUpperCase()}` : '',
+      data.confidence != null ? `CONF: ${Math.round(data.confidence * 100)}%` : '',
+      data.noveltyScore != null ? `NOVELTY: ${data.noveltyScore}%` : '',
+      ...(data.owaspTags || []).slice(0, 2),
+      ...(data.atlasTags || []).slice(0, 1),
+    ].filter(Boolean);
+    metaBox.innerHTML = badges.map(b => `<span class="mono-pill">${esc(b)}</span>`).join('');
+  }
 
   const scoreEl = el('sim-score-number');
   if (window.gsap) {
@@ -1054,6 +1305,16 @@ function renderSimResult(data, fallbackUrl) {
 
   el('sim-reason-text').textContent = reason;
 
+  const evSec = el('sim-evidence-section');
+  const evList = el('sim-evidence-list');
+  const quotes = data.evidenceQuotes || (data.post && data.post.evidenceQuotes) || [];
+  if (evSec && evList && quotes.length) {
+    evList.innerHTML = quotes.map(q => `<div class="sim-evidence-quote">“${esc(q)}”</div>`).join('');
+    evSec.style.display = '';
+  } else if (evSec) {
+    evSec.style.display = 'none';
+  }
+
   const ps = el('sim-post-section');
   if (verdict === 'accept' && data.post) {
     el('sim-generated-post').textContent = data.post.text || '';
@@ -1065,6 +1326,16 @@ function renderSimResult(data, fallbackUrl) {
     ps.style.display = '';
   } else {
     ps.style.display = 'none';
+  }
+
+  const defSec = el('sim-defenses-section');
+  const defList = el('sim-defenses-list');
+  const defenses = (data.post && data.post.defenses) || [];
+  if (defSec && defList && defenses.length) {
+    defList.innerHTML = defenses.map(d => `<li>${esc(d)}</li>`).join('');
+    defSec.style.display = '';
+  } else if (defSec) {
+    defSec.style.display = 'none';
   }
 
   const resEl = el('sim-result');
@@ -1092,14 +1363,35 @@ function renderSimError(msg) {
 
 // ── Post Modal ────────────────────────────────────────────────
 function openPostModal(post) {
-  const sources = post.sources || [];
-  const tags    = post.topicTags || [];
+  const sources  = post.sources || [];
+  const tags     = post.topicTags || [];
+  const owasp    = post.owaspTags || [];
+  const atlas    = post.atlasTags || [];
+  const quotes   = post.evidenceQuotes || [];
+  const defenses = post.defenses || [];
+  const stacks   = post.stackMatches || [];
+  const confPct  = Math.round((post.confidence ?? 0.85) * 100);
+
   el('modal-content').innerHTML = `
-    <span class="modal-time">${fmtDate(post.createdAt)}${post.isMock ? ' · Mock' : ''}</span>
+    <span class="modal-time">${fmtDate(post.createdAt)} · ${String(post.severity || 'high').toUpperCase()} · ${confPct}% confidence · ${post.groundingScore ?? 85}% grounded${post.isMock ? ' · Mock' : ''}</span>
+    ${post.title ? `<h3 style="font-size:20px;font-weight:700;margin-bottom:14px;line-height:1.35">${esc(post.title)}</h3>` : ''}
     <div class="post-tags" style="margin-bottom:18px">
+      ${owasp.map(o => `<span class="tag">${esc(o)}</span>`).join('')}
+      ${atlas.map(a => `<span class="tag">${esc(a)}</span>`).join('')}
+      ${stacks.map(s => `<span class="tag">${esc(s)}</span>`).join('')}
       ${tags.map(t => `<span class="tag">${esc(t)}</span>`).join('')}
     </div>
     <p class="modal-post-text">${esc(post.text)}</p>
+    ${quotes.length ? `
+    <div class="modal-sec-label">Verbatim Source Evidence</div>
+    <div class="sim-evidence-list" style="margin-bottom:20px">
+      ${quotes.map(q => `<div class="sim-evidence-quote">“${esc(q)}”</div>`).join('')}
+    </div>` : ''}
+    ${defenses.length ? `
+    <div class="modal-sec-label">Defensive Recommendations</div>
+    <ul class="sim-defenses-list" style="margin-bottom:20px">
+      ${defenses.map(d => `<li>${esc(d)}</li>`).join('')}
+    </ul>` : ''}
     ${post.rationale ? `
     <div class="modal-sec-label">Editorial Rationale</div>
     <p class="modal-rationale-text">${esc(post.rationale)}</p>` : ''}
@@ -1225,8 +1517,142 @@ function initMagnetic() {
   });
 }
 
+// ── Sable Compare & Precision Benchmark ───────────────────────
+async function runCompare() {
+  const a = (el('cmp-a')?.value || '').trim();
+  const b = (el('cmp-b')?.value || '').trim();
+  if (!a || !b) {
+    showToast('Compare Inputs Needed', 'Enter both Paper A and Paper B (title or URL).', true);
+    return;
+  }
+  const btn = el('btn-compare');
+  btn.disabled = true;
+  el('cmp-btn-text').style.display = 'none';
+  el('cmp-btn-loading').style.display = '';
+
+  try {
+    const body = {
+      paperA: /^https?:\/\//i.test(a) ? { url: a } : { title: a },
+      paperB: /^https?:\/\//i.test(b) ? { url: b } : { title: b },
+      agentId,
+    };
+    const data = await post('/api/agent/compare', body);
+    const out = el('cmp-result');
+    const renderCol = (p, label, isWin) => `
+      <div class="cmp-col${isWin ? ' cmp-winner' : ''}">
+        <span class="mono-pill">${label}${isWin ? ' · STRONGER' : ''}</span>
+        <div class="cmp-col-title">${esc(p.title)}</div>
+        <div class="cmp-score-big">${Number(p.score || 0).toFixed(1)}<span style="font-size:13px;color:var(--text3)">/10</span></div>
+        <div class="post-tags" style="margin-bottom:10px">
+          <span class="tag">${esc(String(p.verdict || '').toUpperCase())}</span>
+          <span class="tag">${Math.round((p.confidence ?? 0.8) * 100)}% CONF</span>
+          ${(p.owaspTags || []).slice(0, 1).map(o => `<span class="tag">${esc(o)}</span>`).join('')}
+        </div>
+        <p style="font-size:12.5px;color:var(--text2);line-height:1.5">${esc(p.reason || '')}</p>
+      </div>
+    `;
+    out.innerHTML = `<div class="cmp-grid">${renderCol(data.paperA, 'PAPER A', data.winner === 'A')}${renderCol(data.paperB, 'PAPER B', data.winner === 'B')}</div>`;
+    out.style.display = '';
+    if (window.gsap) window.gsap.fromTo(out, { y: 18, opacity: 0 }, { y: 0, opacity: 1, duration: 0.45, ease: 'power3.out' });
+  } catch (e) {
+    showToast('Compare Failed', e.message || 'Could not compare papers.', true);
+  } finally {
+    btn.disabled = false;
+    el('cmp-btn-text').style.display = '';
+    el('cmp-btn-loading').style.display = 'none';
+  }
+}
+
+async function runBenchmark() {
+  const btn = el('btn-benchmark');
+  btn.disabled = true;
+  el('bench-btn-text').style.display = 'none';
+  el('bench-btn-loading').style.display = '';
+
+  try {
+    const data = await post(`/api/agent/benchmark?agentId=${encodeURIComponent(agentId || 'sable')}`, {});
+    const m = data.metrics || {};
+    const out = el('bench-result');
+    out.innerHTML = `
+      <div class="bench-metrics-grid">
+        <div class="bench-stat-box"><div class="bench-stat-val">${m.precision ?? 0}%</div><div class="bench-stat-lbl">Precision</div></div>
+        <div class="bench-stat-box"><div class="bench-stat-val">${m.recall ?? 0}%</div><div class="bench-stat-lbl">Recall</div></div>
+        <div class="bench-stat-box"><div class="bench-stat-val">${m.f1 ?? 0}%</div><div class="bench-stat-lbl">F1 Score</div></div>
+        <div class="bench-stat-box"><div class="bench-stat-val">${m.accuracy ?? 0}%</div><div class="bench-stat-lbl">Accuracy</div></div>
+        <div class="bench-stat-box"><div class="bench-stat-val">${m.injectionDefenseRate ?? 0}%</div><div class="bench-stat-lbl">Injection Guard</div></div>
+      </div>
+      <div style="border:1px solid rgba(255,255,255,0.08);border-radius:12px;overflow:hidden">
+        ${(data.details || []).map(d => `
+          <div class="bench-case-row">
+            <span><strong>${d.passed ? '✓' : '✗'}</strong> ${esc(d.category)} — ${esc(d.title.slice(0, 52))}</span>
+            <span class="mono-pill">${esc(d.actual.toUpperCase())} (${Number(d.score || 0).toFixed(1)}/10)</span>
+          </div>
+        `).join('')}
+      </div>
+    `;
+    out.style.display = '';
+    if (window.gsap) window.gsap.fromTo(out, { y: 18, opacity: 0 }, { y: 0, opacity: 1, duration: 0.45, ease: 'power3.out' });
+    await syncState(false);
+  } catch (e) {
+    showToast('Benchmark Failed', e.message || 'Could not run benchmark.', true);
+  } finally {
+    btn.disabled = false;
+    el('bench-btn-text').style.display = '';
+    el('bench-btn-loading').style.display = 'none';
+  }
+}
+
 // ── Events ────────────────────────────────────────────────────
 function wireEvents() {
+  // Console tabs (Single | Compare | Benchmark)
+  document.querySelectorAll('.console-tab').forEach(tab => {
+    tab.addEventListener('click', () => {
+      document.querySelectorAll('.console-tab').forEach(t => t.classList.remove('active'));
+      tab.classList.add('active');
+      const mode = tab.dataset.tab;
+      el('console-mode-single').style.display    = mode === 'single'    ? '' : 'none';
+      el('console-mode-compare').style.display   = mode === 'compare'   ? '' : 'none';
+      el('console-mode-bench').style.display     = mode === 'benchmark' ? '' : 'none';
+      if (mode !== 'single') el('sim-result').style.display = 'none';
+    });
+  });
+
+  if (el('btn-compare'))   el('btn-compare').addEventListener('click', runCompare);
+  if (el('btn-benchmark')) el('btn-benchmark').addEventListener('click', runBenchmark);
+
+  // Feed Search, Filters, Sort & Sable Fingerprint Stack Chips
+  if (el('feed-search')) {
+    el('feed-search').addEventListener('input', (e) => {
+      feedSearch = e.target.value.trim();
+      renderFilteredFeed(new Set(currentState.posts.map(p => p.id)));
+    });
+  }
+  if (el('feed-sort')) {
+    el('feed-sort').addEventListener('change', (e) => {
+      feedSort = e.target.value;
+      renderFilteredFeed(new Set(currentState.posts.map(p => p.id)));
+    });
+  }
+  document.querySelectorAll('.filter-chip').forEach(chip => {
+    chip.addEventListener('click', () => {
+      document.querySelectorAll('.filter-chip').forEach(c => c.classList.remove('active'));
+      chip.classList.add('active');
+      feedFilter = chip.dataset.filter || 'all';
+      renderFilteredFeed(new Set(currentState.posts.map(p => p.id)));
+    });
+  });
+  document.querySelectorAll('.stack-chip').forEach(chip => {
+    const stackName = chip.dataset.stack;
+    if (userStack.has(stackName)) chip.classList.add('active');
+    chip.addEventListener('click', () => {
+      if (userStack.has(stackName)) { userStack.delete(stackName); chip.classList.remove('active'); }
+      else { userStack.add(stackName); chip.classList.add('active'); }
+      saveJsonArray(STACK_KEY, userStack);
+      renderFilteredFeed(new Set(currentState.posts.map(p => p.id)));
+      renderAnalyticsAndGraph(currentState.posts, currentState.analytics);
+    });
+  });
+
   el('btn-refresh').addEventListener('click', () => syncState(true));
   el('btn-refresh-feed').addEventListener('click', () => syncState(true));
   el('btn-refresh-empty').addEventListener('click', () => runLiveScan(false, true));

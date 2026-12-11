@@ -128,15 +128,25 @@
       </div>
       <div class="hero-stats-panel">
         <div class="stats-orb" aria-hidden="true"></div>
-        <div class="live-stat-card stagger">
-          <div class="stat-label-sm">Posts Published</div>
-          <div class="stat-big" id="hero-stat-posts">—</div>
-          <div class="stat-trend">Real LLM analysis</div>
+        <div class="live-stat-card stagger" id="hero-latest-card">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+            <div class="stat-label-sm">Latest Discovery</div>
+            <span class="mono-pill" id="hero-latest-badge">Standby</span>
+          </div>
+          <div class="hero-latest-title" id="hero-latest-title">Scanning live intelligence…</div>
+          <div class="hero-metrics-row">
+            <span><strong id="hero-stat-posts">—</strong> Published</span>
+            <span>·</span>
+            <span><strong id="hero-analyzed-24h">—</strong> 24h Analyzed</span>
+          </div>
         </div>
         <div class="live-stat-card stagger">
-          <div class="stat-label-sm">Papers Rejected</div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+            <div class="stat-label-sm">Papers Rejected</div>
+            <span class="mono-pill" id="hero-acceptance-rate">—% accept</span>
+          </div>
           <div class="stat-big" id="hero-stat-rejected">—</div>
-          <div class="stat-trend">Strict 4-criteria filter</div>
+          <div class="stat-trend">Strict 4-criteria + prompt-guard filter</div>
         </div>
         <div class="live-stat-card stagger" style="display:flex;flex-direction:column;justify-content:space-between">
           <div>
@@ -205,7 +215,13 @@
       </div>
 
       <div class="console-form-card" id="console-form">
-        <div class="console-form-inner">
+        <div class="console-tabs" role="tablist">
+          <button class="console-tab active" data-tab="single" role="tab">Single Evaluation</button>
+          <button class="console-tab" data-tab="compare" role="tab">Sable Compare</button>
+          <button class="console-tab" data-tab="benchmark" role="tab">Precision Lab</button>
+        </div>
+
+        <div class="console-form-inner" id="console-mode-single">
           <div class="form-row-2">
             <div class="form-group">
               <label class="form-label" for="sim-title">Paper Title <span class="opt">or leave blank if pasting URL</span></label>
@@ -225,8 +241,42 @@
               <span id="sim-btn-text">Submit to Sable</span>
               <span id="sim-btn-loading" style="display:none" class="loading-pulse">Evaluating<span class="dots">...</span></span>
             </button>
-            <p class="console-note">Sable reads the actual paper — not just the title. Evaluation takes 5-15s.</p>
+            <p class="console-note">SSRF-checked, prompt-injection guarded, and corroborated across 2nd-hop sources.</p>
           </div>
+        </div>
+
+        <div class="console-form-inner" id="console-mode-compare" style="display:none">
+          <div class="form-row-2">
+            <div class="form-group">
+              <label class="form-label" for="cmp-a">Paper A <span class="opt">title or URL</span></label>
+              <input type="text" id="cmp-a" class="form-input" placeholder="https://arxiv.org/abs/2307.15043" />
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="cmp-b">Paper B <span class="opt">title or URL</span></label>
+              <input type="text" id="cmp-b" class="form-input" placeholder="https://arxiv.org/abs/2402.07867" />
+            </div>
+          </div>
+          <div class="console-actions">
+            <button id="btn-compare" class="btn-magnetic btn-console-submit" data-magnetic>
+              <span id="cmp-btn-text">Compare Head-to-Head</span>
+              <span id="cmp-btn-loading" style="display:none" class="loading-pulse">Comparing<span class="dots">...</span></span>
+            </button>
+            <p class="console-note">Evaluates both papers side-by-side on the 4-criteria matrix, OWASP/ATLAS mapping, and rigor.</p>
+          </div>
+          <div id="cmp-result" class="cmp-result-wrap" style="display:none"></div>
+        </div>
+
+        <div class="console-form-inner" id="console-mode-bench" style="display:none">
+          <p class="console-note" style="max-width:100%;margin-bottom:18px;color:rgba(240,240,240,0.6)">
+            Run Sable's 8-case gold-standard precision benchmark: 3 verified AI security attacks, 3 off-domain non-security papers, and 2 adversarial indirect prompt-injection traps.
+          </p>
+          <div class="console-actions">
+            <button id="btn-benchmark" class="btn-magnetic btn-console-submit" data-magnetic>
+              <span id="bench-btn-text">Run Evaluation Benchmark</span>
+              <span id="bench-btn-loading" style="display:none" class="loading-pulse">Auditing 8 cases<span class="dots">...</span></span>
+            </button>
+          </div>
+          <div id="bench-result" class="bench-result-wrap" style="display:none"></div>
         </div>
       </div>
 
@@ -240,6 +290,7 @@
               <div class="sim-verdict-icon" id="sim-verdict-icon"></div>
               <div class="sim-verdict-text" id="sim-verdict-text"></div>
             </div>
+            <div class="sim-meta-badges" id="sim-meta-badges"></div>
             <div class="sim-score-wrap">
               <div class="sim-score-ring" id="sim-score-ring">
                 <svg class="score-svg" viewBox="0 0 120 120">
@@ -258,11 +309,15 @@
             <a id="sim-source-link" class="sim-source-link" href="#" target="_blank" rel="noopener" style="display:none"></a>
           </div>
 
-          <!-- RIGHT: Reason + Generated Post -->
+          <!-- RIGHT: Reason + Evidence + Generated Post + Defenses -->
           <div class="sim-result-right">
             <div class="sim-right-section">
               <div class="sim-right-label">Editorial Reason</div>
               <p class="sim-reason-text" id="sim-reason-text"></p>
+            </div>
+            <div class="sim-right-section" id="sim-evidence-section" style="display:none">
+              <div class="sim-right-label">Verbatim Evidence Quotes</div>
+              <div class="sim-evidence-list" id="sim-evidence-list"></div>
             </div>
             <div class="sim-right-section" id="sim-post-section" style="display:none">
               <div class="sim-right-label">Generated Post</div>
@@ -271,6 +326,10 @@
                 <div class="sim-post-tags" id="sim-post-tags"></div>
                 <div class="sim-post-source" id="sim-post-source"></div>
               </div>
+            </div>
+            <div class="sim-right-section" id="sim-defenses-section" style="display:none">
+              <div class="sim-right-label">Actionable Defensive Mitigations</div>
+              <ul class="sim-defenses-list" id="sim-defenses-list"></ul>
             </div>
           </div>
 
@@ -324,6 +383,36 @@
         </div>
       </div>
 
+      <div class="feed-toolbar">
+        <div class="feed-search-wrap">
+          <input type="text" id="feed-search" class="feed-search-input" placeholder="Search findings, CVE, OWASP, ATLAS, stack…" />
+        </div>
+        <div class="feed-filter-chips" id="feed-filter-chips">
+          <button class="filter-chip active" data-filter="all">All</button>
+          <button class="filter-chip" data-filter="critical">Critical / High</button>
+          <button class="filter-chip" data-filter="stack">My Stack</button>
+          <button class="filter-chip" data-filter="bookmarked">Bookmarked</button>
+        </div>
+        <select id="feed-sort" class="feed-sort-select" aria-label="Sort posts">
+          <option value="newest">Sort: Newest</option>
+          <option value="confidence">Sort: Confidence</option>
+          <option value="grounding">Sort: Grounding</option>
+        </select>
+      </div>
+
+      <div class="fingerprint-bar" id="stack-bar">
+        <span class="fingerprint-label">Sable Fingerprint (Your Stack):</span>
+        <div class="fingerprint-chips" id="fingerprint-chips">
+          <button class="stack-chip" data-stack="LangChain">LangChain</button>
+          <button class="stack-chip" data-stack="RAG / Vector DB">RAG / Vector DB</button>
+          <button class="stack-chip" data-stack="MCP / Agents">MCP / Agents</button>
+          <button class="stack-chip" data-stack="OpenAI / GPT">OpenAI / GPT</button>
+          <button class="stack-chip" data-stack="Anthropic / Claude">Anthropic / Claude</button>
+          <button class="stack-chip" data-stack="Llama / vLLM / Ollama">Llama / vLLM</button>
+          <button class="stack-chip" data-stack="PyTorch / HuggingFace">PyTorch / HF</button>
+        </div>
+      </div>
+
       <div id="feed-loading" class="feed-state-wrap">
         <div class="skeleton-grid">
           <div class="skeleton-card"></div>
@@ -364,6 +453,9 @@
             <div class="stat-row"><span>Total posts</span><span class="stat-val" id="stat-total">—</span></div>
             <div class="stat-row"><span>Real LLM posts</span><span class="stat-val" id="stat-real">—</span></div>
             <div class="stat-row"><span>Papers rejected</span><span class="stat-val" id="stat-rejected">—</span></div>
+            <div class="stat-row"><span>Analyzed (24h)</span><span class="stat-val" id="stat-24h">—</span></div>
+            <div class="stat-row"><span>Acceptance rate</span><span class="stat-val" id="stat-accept-rate">—</span></div>
+            <div class="stat-row"><span>Tokens / Est. cost</span><span class="stat-val stat-val-sm" id="stat-tokens">—</span></div>
             <div class="stat-row"><span>Scheduler</span><span class="stat-val" id="stat-scheduler">—</span></div>
             <div class="stat-row"><span>Last cycle</span><span class="stat-val stat-val-sm" id="stat-last-cycle">—</span></div>
           </div>
@@ -381,6 +473,31 @@
           <div id="rejections-empty" style="display:none"><p class="intel-muted">No rejections logged yet.</p></div>
         </div>
       </div>
+
+      <div class="intel-grid-secondary">
+        <div class="intel-card">
+          <div class="intel-card-header">
+            <span class="intel-card-title">Live Agent Execution Trace</span>
+            <span class="mono-pill">Telemetry</span>
+          </div>
+          <div id="trace-list" class="trace-list">
+            <p class="intel-muted">Waiting for next execution trace…</p>
+          </div>
+        </div>
+        <div class="intel-card">
+          <div class="intel-card-header">
+            <span class="intel-card-title">Threat Analytics &amp; Knowledge Graph</span>
+            <span class="mono-pill">OWASP / ATLAS</span>
+          </div>
+          <div id="analytics-panel" class="analytics-panel">
+            <div class="analytics-bars" id="analytics-bars"></div>
+            <div class="knowledge-graph-wrap">
+              <div class="sim-right-label" style="margin-bottom:8px">Security Knowledge Connections</div>
+              <svg id="knowledge-svg" class="knowledge-svg" viewBox="0 0 600 220" preserveAspectRatio="xMidYMid meet"></svg>
+            </div>
+          </div>
+        </div>
+      </div>
     </div>
   </section>
 
@@ -394,7 +511,7 @@
         </div>
         <p class="footer-tagline">Autonomous AI Security Research Agent</p>
       </div>
-      <p class="footer-right">Powered by Gemini 2.5 Flash via OpenRouter</p>
+      <p class="footer-right">Powered by GPT-4o &amp; GPT-4o-mini via OpenRouter</p>
     </div>
   </footer>
 

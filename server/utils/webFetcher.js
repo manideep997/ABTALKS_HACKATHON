@@ -1,6 +1,7 @@
 'use strict';
 
 const axios = require('axios');
+const { validateExternalUrl } = require('./urlValidator');
 
 let pdfParse = null;
 try {
@@ -113,6 +114,11 @@ async function fetchWebContent(rawUrl, paperTitle = '') {
 
   // ── 4. PDF extraction for non-arXiv PDFs ─────────────────────────────────
   if (url && url.startsWith('http') && (/\/pdf\/|\.pdf(\?|$)/i.test(url))) {
+    const check = await validateExternalUrl(url);
+    if (!check.valid) {
+      console.warn(`[FETCHER SSRF BLOCKED] ${url} — ${check.reason}`);
+      return cache(cacheKey, '');
+    }
     try {
       result = await fetchPdfContent(url);
       if (result) return cache(cacheKey, result);
@@ -123,6 +129,11 @@ async function fetchWebContent(rawUrl, paperTitle = '') {
 
   // ── 5. Direct URL HTML scrape ────────────────────────────────────────────
   if (url && url.startsWith('http') && !isDOI && !/\/pdf\/|\.pdf(\?|$)/i.test(url)) {
+    const check = await validateExternalUrl(url);
+    if (!check.valid) {
+      console.warn(`[FETCHER SSRF BLOCKED] ${url} — ${check.reason}`);
+      return cache(cacheKey, '');
+    }
     try {
       const scraped = await scrapeDirectUrl(url);
       if (scraped && scraped.length > 150) {
@@ -199,9 +210,10 @@ async function fetchGithubRepo(owner, repo) {
   const cleanRepo = repo.replace(/\.git$/i, '');
   const headers = { 'User-Agent': 'Sable-SecurityBot/1.0', Accept: 'application/vnd.github+json' };
 
-  const [metaRes, readmeRes] = await Promise.allSettled([
+  const [metaRes, readmeRes, treeRes] = await Promise.allSettled([
     axios.get(`https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(cleanRepo)}`, { timeout: 5500, headers }),
     axios.get(`https://raw.githubusercontent.com/${encodeURIComponent(owner)}/${encodeURIComponent(cleanRepo)}/HEAD/README.md`, { timeout: 5500, responseType: 'text', headers: { 'User-Agent': 'Sable-SecurityBot/1.0' } }),
+    axios.get(`https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(cleanRepo)}/git/trees/HEAD?recursive=1`, { timeout: 4500, headers }),
   ]);
 
   const meta = metaRes.status === 'fulfilled' ? metaRes.value.data : null;
@@ -213,6 +225,14 @@ async function fetchGithubRepo(owner, repo) {
         readmeText = Buffer.from(apiReadme.data.content, 'base64').toString('utf8');
       }
     } catch (_e) {}
+  }
+
+  let codeStats = '';
+  if (treeRes.status === 'fulfilled' && Array.isArray(treeRes.value.data?.tree)) {
+    const files = treeRes.value.data.tree.filter(n => n.type === 'blob');
+    const codeFiles = files.filter(f => /\.(py|js|ts|go|rs|sh|c|cpp)$/i.test(f.path));
+    const testFiles = files.filter(f => /test|eval|benchmark|poc|exploit/i.test(f.path));
+    codeStats = `Repo Files: ${files.length} total, ${codeFiles.length} code files, ${testFiles.length} test/PoC files`;
   }
 
   const cleanReadme = readmeText
@@ -228,17 +248,18 @@ async function fetchGithubRepo(owner, repo) {
   return [
     `GitHub Repository: ${meta?.full_name || `${owner}/${cleanRepo}`}`,
     meta?.stargazers_count != null ? `Stars: ${meta.stargazers_count} | Language: ${meta.language || 'Unknown'}` : '',
+    codeStats,
     Array.isArray(meta?.topics) && meta.topics.length ? `Topics: ${meta.topics.slice(0, 8).join(', ')}` : '',
     meta?.description ? `Description: ${meta.description}` : '',
     cleanReadme ? `README Excerpt: ${cleanReadme}` : '',
   ].filter(Boolean).join('\n') || null;
 }
 
-// ── PDF Extraction ────────────────────────────────────────────────────────────
+// ── Deep Section-Aware PDF Extraction ─────────────────────────────────────────
 async function fetchPdfContent(url) {
   if (!pdfParse) return null;
   const resp = await axios.get(url, {
-    timeout: 9000,
+    timeout: 9500,
     maxContentLength: 5 * 1024 * 1024,
     responseType: 'arraybuffer',
     headers: { 'User-Agent': 'Mozilla/5.0 (compatible; Sable-SecurityBot/1.0)' },
@@ -248,10 +269,28 @@ async function fetchPdfContent(url) {
     return null;
   }
   const parsed = await pdfParse(Buffer.from(resp.data));
-  const text = (parsed?.text || '').replace(/\s+/g, ' ').trim();
-  if (text.length < 100) return null;
-  console.log(`[FETCHER] Parsed PDF (${parsed.numpages || '?'} pages, ${text.length} chars).`);
-  return `PDF Document Content:\n${text.substring(0, 3500)}`;
+  const raw = String(parsed?.text || '').replace(/\r/g, '\n');
+  const norm = raw.replace(/\s+/g, ' ').trim();
+  if (norm.length < 100) return null;
+
+  // Extract key empirical sections if present so attacks/ASRs/results aren't lost after intro
+  const sections = [];
+  const head = norm.substring(0, 3200);
+  sections.push(`Opening / Abstract:\n${head}`);
+
+  const evalMatch = norm.match(/\b(?:evaluation|experiments?|empirical\s+results?|attack\s+success\s+rate|results?\s+and\s+discussion)\b([\s\S]{120,2400})/i);
+  if (evalMatch && evalMatch[1]) {
+    sections.push(`Evaluation / Results Excerpt:\n${evalMatch[1].trim()}`);
+  }
+
+  const limitMatch = norm.match(/\b(?:mitigations?|defenses?|limitations?|conclusion)\b([\s\S]{100,1500})/i);
+  if (limitMatch && limitMatch[1]) {
+    sections.push(`Mitigations / Conclusion Excerpt:\n${limitMatch[1].trim()}`);
+  }
+
+  const combined = sections.join('\n\n').substring(0, 12000);
+  console.log(`[FETCHER] Parsed PDF (${parsed.numpages || '?'} pages, extracted ${combined.length} chars).`);
+  return `PDF Document Content (${parsed.numpages || '?'} pages):\n${combined}`;
 }
 
 // ── Title similarity guard ────────────────────────────────────────────────────

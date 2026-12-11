@@ -4,12 +4,15 @@ const express = require('express');
 const router = express.Router();
 const { randomUUID } = require('crypto');
 const config = require('../config');
-const { getDb } = require('../db/database');
+const { getDb, logTrace } = require('../db/database');
 const { runCycle, startScheduler, getSchedulerState } = require('../pipeline/scheduler');
 const { judgeCandidates } = require('../pipeline/judgment');
 const { getRollingMemory } = require('../pipeline/memory');
 const { generatePost } = require('../pipeline/writer');
 const { fetchWebContent, resolveTitleToUrl, normalizeArxivUrl } = require('../utils/webFetcher');
+const { validateExternalUrl } = require('../utils/urlValidator');
+const { corroborateCandidate } = require('../pipeline/corroborator');
+const { runBenchmarkSuite } = require('../pipeline/benchmark');
 
 /**
  * POST /api/agent/init
@@ -57,6 +60,38 @@ router.post('/init', async (req, res) => {
   }
 });
 
+function safeJsonArray(str) {
+  try {
+    const parsed = JSON.parse(str || '[]');
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function mapPostRow(row) {
+  return {
+    id: row.id,
+    createdAt: row.created_at,
+    title: row.title || '',
+    text: row.text || '',
+    rationale: row.rationale || '',
+    sources: safeJsonArray(row.sources_json),
+    agentId: row.agent_id,
+    topicTags: safeJsonArray(row.topic_tags_json),
+    isMock: row.is_mock === 1,
+    confidence: row.confidence ?? 0.85,
+    severity: row.severity || 'high',
+    owaspTags: safeJsonArray(row.owasp_tags_json),
+    atlasTags: safeJsonArray(row.atlas_tags_json),
+    evidenceQuotes: safeJsonArray(row.evidence_quotes_json),
+    stackMatches: safeJsonArray(row.stack_matches_json),
+    defenses: safeJsonArray(row.defenses_json),
+    groundingScore: row.grounding_score ?? 85,
+    noveltyScore: row.novelty_score ?? 100,
+  };
+}
+
 /**
  * GET /api/agent/feed?agentId=<id>
  * Returns { posts: [...] } in reverse chronological order.
@@ -67,31 +102,13 @@ router.get('/feed', (req, res) => {
 
   try {
     const rows = db.prepare(`
-      SELECT id, agent_id, created_at, text, rationale, sources_json, topic_tags_json, is_mock
+      SELECT *
       FROM posts
       WHERE agent_id = ?
       ORDER BY created_at DESC
     `).all(agentId);
 
-    const posts = rows.map(row => {
-      let sources = [];
-      let topicTags = [];
-      try { sources = JSON.parse(row.sources_json || '[]'); } catch (_e) {}
-      try { topicTags = JSON.parse(row.topic_tags_json || '[]'); } catch (_e) {}
-
-      return {
-        id: row.id,
-        createdAt: row.created_at,
-        text: row.text || '',
-        rationale: row.rationale || '',
-        sources: Array.isArray(sources) ? sources : [],
-        // dashboard extras
-        agentId: row.agent_id,
-        topicTags,
-        isMock: row.is_mock === 1,
-      };
-    });
-
+    const posts = rows.map(mapPostRow);
     return res.json({ posts });
   } catch (err) {
     console.error(`[API ERROR] /feed failed: ${err.message}`);
@@ -99,36 +116,78 @@ router.get('/feed', (req, res) => {
   }
 });
 
+function buildAnalytics(posts, rejections, db, agentId) {
+  const owaspCounts = {};
+  const atlasCounts = {};
+  const severityCounts = { critical: 0, high: 0, medium: 0, low: 0 };
+  const sourceCounts = {};
+  const stackCounts = {};
+
+  for (const p of posts) {
+    const sev = severityCounts[p.severity] != null ? p.severity : 'medium';
+    severityCounts[sev]++;
+
+    for (const o of (p.owaspTags || [])) owaspCounts[o] = (owaspCounts[o] || 0) + 1;
+    for (const a of (p.atlasTags || [])) atlasCounts[a] = (atlasCounts[a] || 0) + 1;
+    for (const st of (p.stackMatches || [])) stackCounts[st] = (stackCounts[st] || 0) + 1;
+
+    const firstSrc = (p.sources || [])[0] || '';
+    let srcLabel = 'Web';
+    if (firstSrc.includes('arxiv.org')) srcLabel = 'arXiv';
+    else if (firstSrc.includes('github.com/advisories')) srcLabel = 'GHSA';
+    else if (firstSrc.includes('github.com')) srcLabel = 'GitHub';
+    else if (firstSrc.includes('nvd.nist.gov')) srcLabel = 'NVD-CVE';
+    else if (firstSrc.includes('trailofbits')) srcLabel = 'TrailOfBits';
+    else if (firstSrc.includes('ycombinator')) srcLabel = 'HackerNews';
+    sourceCounts[srcLabel] = (sourceCounts[srcLabel] || 0) + 1;
+  }
+
+  const totalEvaluated = posts.length + rejections.length;
+  const acceptanceRate = totalEvaluated > 0 ? Math.round((posts.length / totalEvaluated) * 100) : 0;
+
+  const dayAgoIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+  const analyzed24h =
+    posts.filter(p => (p.createdAt || '') >= dayAgoIso).length +
+    rejections.filter(r => (r.scored_at || '') >= dayAgoIso).length;
+
+  let tokensTotal = 0;
+  let costUsd = 0;
+  try {
+    const tok = db.prepare(`
+      SELECT SUM(prompt_tokens + completion_tokens) as total_tok, SUM(cost_usd) as total_cost
+      FROM token_usage WHERE agent_id = ?
+    `).get(agentId);
+    tokensTotal = tok?.total_tok || 0;
+    costUsd = Math.round((tok?.total_cost || 0) * 10000) / 10000;
+  } catch (_e) {}
+
+  return {
+    acceptanceRate,
+    analyzed24h,
+    tokensTotal,
+    costUsd,
+    severityCounts,
+    owaspCounts,
+    atlasCounts,
+    sourceCounts,
+    stackCounts,
+  };
+}
+
 /**
- * Helper: collect posts, rejections, and stats for an agent in one snapshot
- * (avoids Vercel multi-container split-brain across parallel GET requests).
+ * Helper: collect posts, rejections, stats, execution traces, and analytics in one snapshot.
  */
 function getAgentSnapshot(db, agentId) {
   const state = getSchedulerState();
 
   const postRows = db.prepare(`
-    SELECT id, agent_id, created_at, text, rationale, sources_json, topic_tags_json, is_mock
+    SELECT *
     FROM posts
     WHERE agent_id = ?
     ORDER BY created_at DESC
   `).all(agentId);
 
-  const posts = postRows.map(row => {
-    let sources = [];
-    let topicTags = [];
-    try { sources = JSON.parse(row.sources_json || '[]'); } catch (_e) {}
-    try { topicTags = JSON.parse(row.topic_tags_json || '[]'); } catch (_e) {}
-    return {
-      id: row.id,
-      createdAt: row.created_at,
-      text: row.text || '',
-      rationale: row.rationale || '',
-      sources: Array.isArray(sources) ? sources : [],
-      agentId: row.agent_id,
-      topicTags,
-      isMock: row.is_mock === 1,
-    };
-  });
+  const posts = postRows.map(mapPostRow);
 
   const rejections = db.prepare(`
     SELECT id, title, url, reason, score, scored_at
@@ -136,6 +195,14 @@ function getAgentSnapshot(db, agentId) {
     WHERE agent_id = ?
     ORDER BY scored_at DESC
     LIMIT 30
+  `).all(agentId);
+
+  const traces = db.prepare(`
+    SELECT id, run_id, step, status, detail, duration_ms, tokens_used, cost_usd, created_at
+    FROM execution_logs
+    WHERE agent_id = ?
+    ORDER BY created_at DESC
+    LIMIT 25
   `).all(agentId);
 
   const counts = db.prepare(`
@@ -151,9 +218,13 @@ function getAgentSnapshot(db, agentId) {
     SELECT COUNT(id) as total FROM rejected_topics WHERE agent_id = ?
   `).get(agentId);
 
+  const analytics = buildAnalytics(posts, rejections, db, agentId);
+
   return {
     posts,
     rejections,
+    traces,
+    analytics,
     stats: {
       total_posts: counts ? (counts.total || 0) : 0,
       real_llm_posts: counts ? (counts.real_posts || 0) : 0,
@@ -163,6 +234,10 @@ function getAgentSnapshot(db, agentId) {
       last_cycle_at: state.lastCycleAt,
       last_cycle_result: state.lastCycleResult,
       is_cycle_running: state.isCycleRunning,
+      analyzed_24h: analytics.analyzed24h,
+      acceptance_rate: analytics.acceptanceRate,
+      tokens_total: analytics.tokensTotal,
+      cost_usd: analytics.costUsd,
     },
   };
 }
@@ -328,6 +403,12 @@ router.post('/simulate', async (req, res) => {
 
   const agentId = req.query.agentId || rawBody.agentId || config.PERSONA.id;
   let targetUrl = rawUrl && /^https?:\/\//i.test(rawUrl) ? normalizeArxivUrl(rawUrl) : null;
+  if (targetUrl) {
+    const check = await validateExternalUrl(targetUrl);
+    if (!check.valid) {
+      return res.status(400).json({ error: `Invalid or blocked URL: ${check.reason}` });
+    }
+  }
   let webContent = '';
 
   // Resolve URL from title if only title was supplied
@@ -382,8 +463,9 @@ router.post('/simulate', async (req, res) => {
     fetchedContent,
   };
 
+  const runId = `sim_${Date.now().toString(36)}`;
   try {
-    const judgmentResponse = await judgeCandidates([candidate], agentId);
+    const judgmentResponse = await judgeCandidates([candidate], agentId, runId);
 
     if (!judgmentResponse.success) {
       return res.status(500).json({ error: judgmentResponse.error || 'Judgment failed.' });
@@ -394,10 +476,17 @@ router.post('/simulate', async (req, res) => {
       return res.status(500).json({ error: 'No judgment returned.' });
     }
 
+    const corrob = await corroborateCandidate(candidate, agentId);
     let post = null;
     if (judgment.verdict === 'accept') {
       const memory = getRollingMemory(agentId);
-      const writeResult = await generatePost(candidate, memory, agentId);
+      const writeResult = await generatePost(candidate, memory, agentId, {
+        runId,
+        judgment,
+        extraSources: corrob.extraSources,
+        corroborationNotes: corrob.corroborationNotes,
+        noveltyScore: corrob.noveltyScore,
+      });
       if (writeResult.success) post = writeResult.post;
     }
 
@@ -405,6 +494,14 @@ router.post('/simulate', async (req, res) => {
     return res.json({
       verdict: judgment.verdict,
       score: typeof judgment.final_score === 'number' ? judgment.final_score : judgment.score,
+      severity: judgment.severity || 'medium',
+      confidence: judgment.confidence ?? 0.85,
+      owaspTags: judgment.owaspTags || [],
+      atlasTags: judgment.atlasTags || [],
+      affectedStack: judgment.affectedStack || [],
+      evidenceQuotes: judgment.evidenceQuotes || [],
+      noveltyScore: corrob.noveltyScore,
+      corroborationNotes: corrob.corroborationNotes,
       criteria: judgment.criteria || null,
       reason: judgment.reason || 'No reason returned.',
       topicTags: judgment.topicTags || [],
@@ -416,6 +513,114 @@ router.post('/simulate', async (req, res) => {
     });
   } catch (err) {
     console.error(`[API ERROR] /simulate failed: ${err.message}`);
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+/**
+ * Helper to resolve a single paper input ({ title?, url? }) into a candidate object.
+ */
+async function resolvePaperInput(input) {
+  let uTitle = (input?.title || '').trim();
+  let rUrl = (input?.url || '').trim();
+  if (!rUrl && /^https?:\/\//i.test(uTitle)) {
+    rUrl = uTitle;
+    uTitle = '';
+  }
+  let targetUrl = rUrl && /^https?:\/\//i.test(rUrl) ? normalizeArxivUrl(rUrl) : null;
+  if (targetUrl) {
+    const check = await validateExternalUrl(targetUrl);
+    if (!check.valid) throw new Error(`Blocked URL (${check.reason})`);
+  }
+  if (!targetUrl && uTitle) {
+    try {
+      const resolved = await resolveTitleToUrl(uTitle);
+      if (resolved) targetUrl = normalizeArxivUrl(resolved);
+    } catch (_e) {}
+  }
+  let content = '';
+  if (targetUrl) {
+    content = (await fetchWebContent(targetUrl, uTitle).catch(() => '')) || '';
+  }
+  const canonicalTitle = extractCanonicalTitle(content, uTitle || targetUrl);
+  return {
+    title: canonicalTitle,
+    url: targetUrl || '',
+    snippet: '',
+    source: 'Compare',
+    publishedAt: new Date().toISOString(),
+    fetchedContent: content || `Paper Title: ${canonicalTitle}`,
+  };
+}
+
+/**
+ * POST /api/agent/compare (Sable Compare)
+ * Compares 2 papers/URLs side-by-side using the 4-criteria matrix + OWASP/ATLAS + novelty.
+ */
+router.post('/compare', async (req, res) => {
+  const { paperA, paperB, agentId: reqAgentId } = req.body || {};
+  const agentId = req.query.agentId || reqAgentId || config.PERSONA.id;
+  if ((!paperA?.title && !paperA?.url) || (!paperB?.title && !paperB?.url)) {
+    return res.status(400).json({ error: 'Provide both Paper A and Paper B (title or URL).' });
+  }
+
+  try {
+    const [candA, candB] = await Promise.all([resolvePaperInput(paperA), resolvePaperInput(paperB)]);
+    const runId = `cmp_${Date.now().toString(36)}`;
+    const jResp = await judgeCandidates([candA, candB], agentId, runId);
+    if (!jResp.success) {
+      return res.status(500).json({ error: jResp.error || 'Comparison failed.' });
+    }
+    const [jA, jB] = jResp.judgments;
+    const scoreA = jA?.score ?? 0;
+    const scoreB = jB?.score ?? 0;
+    const winner = Math.abs(scoreA - scoreB) < 0.2 ? 'tie' : (scoreA > scoreB ? 'A' : 'B');
+
+    logTrace(agentId, runId, 'COMPARE', 'ok', `Compared "${candA.title.slice(0, 35)}" (${scoreA}) vs "${candB.title.slice(0, 35)}" (${scoreB}) -> winner: ${winner}`);
+
+    return res.json({
+      winner,
+      paperA: { ...jA, title: candA.title, url: candA.url },
+      paperB: { ...jB, title: candB.title, url: candB.url },
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+/**
+ * POST /api/agent/benchmark (Sable Lab Evaluation Benchmark)
+ * Evaluates precision, recall, F1, and indirect prompt-injection resistance on 8 curated cases.
+ */
+router.post('/benchmark', async (req, res) => {
+  const agentId = req.query.agentId || (req.body || {}).agentId || config.PERSONA.id;
+  try {
+    const report = await runBenchmarkSuite(agentId);
+    if (!report.success) return res.status(500).json({ error: report.error });
+    logTrace(
+      agentId,
+      `bench_${Date.now().toString(36)}`,
+      'BENCHMARK',
+      'ok',
+      `Precision ${report.metrics.precision}%, Recall ${report.metrics.recall}%, F1 ${report.metrics.f1}%, Injection Defense ${report.metrics.injectionDefenseRate}%`,
+      report.durationMs
+    );
+    return res.json(report);
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+/**
+ * GET /api/agent/analytics?agentId=<id>
+ */
+router.get('/analytics', (req, res) => {
+  const db = getDb();
+  const agentId = req.query.agentId || config.PERSONA.id;
+  try {
+    const snap = getAgentSnapshot(db, agentId);
+    return res.json({ analytics: snap.analytics, traces: snap.traces });
+  } catch (err) {
     return res.status(500).json({ error: err.message });
   }
 });
@@ -472,6 +677,10 @@ router.post('/fetch-content', async (req, res) => {
   }
 
   if (targetUrl) {
+    const check = await validateExternalUrl(targetUrl);
+    if (!check.valid) {
+      return res.status(400).json({ error: `Blocked URL: ${check.reason}` });
+    }
     try {
       fetchedContent = await fetchWebContent(targetUrl, title.trim());
       // Discard if we got Google Scholar / search engine UI garbage
