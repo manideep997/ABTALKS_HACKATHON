@@ -6,8 +6,12 @@
   <title>Sable — Autonomous AI Security Researcher</title>
   <meta name="description" content="Sable is an autonomous AI agent that monitors AI security research, applies a strict 4-criteria editorial matrix, and publishes verified intelligence." />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:ital,opsz,wght@0,14..32,300;0,14..32,400;0,14..32,500;0,14..32,600;0,14..32,700;0,14..32,800;0,14..32,900;1,14..32,300;1,14..32,400&display=swap" rel="stylesheet" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:ital,opsz,wght@0,14..32,300;0,14..32,400;0,14..32,500;0,14..32,600;0,14..32,700;0,14..32,800;0,14..32,900;1,14..32,300;1,14..32,400&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="css/style.css" />
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.5/gsap.min.js" defer></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.5/ScrollTrigger.min.js" defer></script>
+  <script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js" defer></script>
 </head>
 <body>
 
@@ -19,6 +23,9 @@
 
   <!-- ░░ REVEAL OVERLAY ░░ -->
   <div id="reveal-overlay" aria-hidden="true"></div>
+
+  <!-- ░░ PAGE TRANSITION CURTAIN ░░ -->
+  <div id="page-transition-curtain" aria-hidden="true"></div>
 
   <!-- ░░ CURSOR ░░ -->
   <div id="cursor" aria-hidden="true"></div>
@@ -159,11 +166,11 @@
         <div class="console-form-inner">
           <div class="form-row-2">
             <div class="form-group">
-              <label class="form-label" for="sim-title">Paper Title <span class="req">*</span></label>
+              <label class="form-label" for="sim-title">Paper Title <span class="opt">or leave blank if pasting URL</span></label>
               <input type="text" id="sim-title" class="form-input" placeholder="e.g. Universal and Transferable Adversarial Attacks on Aligned Language Models" />
             </div>
             <div class="form-group">
-              <label class="form-label" for="sim-url">Direct URL <span class="opt">optional</span></label>
+              <label class="form-label" for="sim-url">Direct URL <span class="opt">optional if title given</span></label>
               <input type="text" id="sim-url" class="form-input" placeholder="https://arxiv.org/abs/2307.15043" />
             </div>
           </div>
@@ -239,7 +246,12 @@
           <h2 class="section-title">Research intelligence, verified.</h2>
         </div>
         <div class="feed-controls">
+          <span class="scan-countdown" id="scan-countdown">Auto-scan: 45s</span>
           <span class="last-updated" id="last-updated">—</span>
+          <button id="btn-scan-now" class="btn-magnetic btn-scan-now" data-magnetic>
+            <i data-lucide="radar" class="icon-inline"></i>
+            <span id="scan-btn-text">Scan Live Sources</span>
+          </button>
           <button id="btn-refresh-feed" class="btn-magnetic btn-outline-dark" data-magnetic>↻ Refresh</button>
         </div>
       </div>
@@ -290,7 +302,10 @@
         </div>
         <div class="intel-card intel-card-wide">
           <div class="intel-card-header">
-            <span class="intel-card-title">Recent Rejections</span>
+            <div style="display:flex;align-items:center;gap:10px">
+              <span class="intel-card-title">Recent Rejections</span>
+              <span class="rejections-count-badge" id="rejections-count-badge">0</span>
+            </div>
             <button id="btn-rejections-refresh" class="icon-btn-sm" title="Refresh">↻</button>
           </div>
           <div id="rejections-loading"><p class="intel-muted">Loading rejection log…</p></div>
@@ -323,6 +338,9 @@
     </div>
   </div>
 
-  <script src="js/main.js"></script>
+  <!-- ░░ TOAST NOTIFICATIONS ░░ -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script src="js/main.js" defer></script>
 </body>
 </html>

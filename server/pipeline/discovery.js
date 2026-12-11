@@ -4,9 +4,10 @@ const axios = require('axios');
 const crypto = require('crypto');
 const { getDb } = require('../db/database');
 
+const AI_SEC_REGEX = /\b(llm|ai|language model|gpt|claude|gemini|langchain|llamaindex|openai|anthropic|huggingface|transformers|mcp|ollama|vllm|rag|prompt|jailbreak|pytorch|tensorflow|onnx|gradio|mlflow|agent|vector|embedding|deepfake|adversarial|backdoor)\b/i;
+
 /**
  * Generate a fuzzy fingerprint from a title for deduplication.
- * Lowercase, strip non-alphanumeric, collapse spaces.
  */
 function createFingerprint(title) {
   const normalized = (title || '')
@@ -18,27 +19,35 @@ function createFingerprint(title) {
 }
 
 /**
- * Fetch candidate topics from Hacker News Algolia API (No API key required)
+ * 1. Hacker News Algolia API (No API key required)
  */
 async function fetchHackerNews() {
   try {
-    const url = 'https://hn.algolia.com/api/v1/search?query=(jailbreak+OR+prompt+injection+OR+LLM+security+OR+RAG+security)&tags=story&numericFilters=created_at_i>0';
-    const response = await axios.get(url, { timeout: 8000 });
-    const hits = (response.data && response.data.hits) || [];
-
+    const queries = [
+      'https://hn.algolia.com/api/v1/search?query=prompt+injection+LLM+security&tags=story&hitsPerPage=8',
+      'https://hn.algolia.com/api/v1/search?query=jailbreak+LLM&tags=story&hitsPerPage=8',
+    ];
+    const responses = await Promise.all(queries.map(u => axios.get(u, { timeout: 7000 })));
+    const seenIds = new Set();
     const candidates = [];
-    for (const hit of hits) {
-      const itemUrl = hit.url || `https://news.ycombinator.com/item?id=${hit.objectID}`;
-      const title = hit.title || '';
-      if (!title) continue;
 
-      candidates.push({
-        title: title.trim(),
-        url: itemUrl,
-        snippet: hit.story_text ? hit.story_text.substring(0, 300) : `HN points: ${hit.points || 0}, comments: ${hit.num_comments || 0}`,
-        source: 'HackerNews',
-        publishedAt: hit.created_at || new Date().toISOString(),
-      });
+    for (const response of responses) {
+      const hits = (response.data && response.data.hits) || [];
+      for (const hit of hits) {
+        if (seenIds.has(hit.objectID)) continue;
+        seenIds.add(hit.objectID);
+        const itemUrl = hit.url || `https://news.ycombinator.com/item?id=${hit.objectID}`;
+        const title = hit.title || '';
+        if (!title) continue;
+
+        candidates.push({
+          title: title.trim(),
+          url: itemUrl,
+          snippet: hit.story_text ? hit.story_text.substring(0, 500) : `HN points: ${hit.points || 0}, comments: ${hit.num_comments || 0}`,
+          source: 'HackerNews',
+          publishedAt: hit.created_at || new Date().toISOString(),
+        });
+      }
     }
     return candidates;
   } catch (err) {
@@ -48,15 +57,14 @@ async function fetchHackerNews() {
 }
 
 /**
- * Fetch candidate topics from arXiv cs.CR / cs.AI API (No API key required)
+ * 2. arXiv cs.CR (Cryptography & Security) API
  */
 async function fetchArXiv() {
   try {
-    const url = 'http://export.arxiv.org/api/query?search_query=(cat:cs.CR+OR+cat:cs.AI)+AND+(LLM+OR+adversarial+OR+prompt+injection+OR+RAG+OR+vulnerability)&sortBy=submittedDate&sortOrder=descending&max_results=20';
-    const response = await axios.get(url, { timeout: 10000 });
+    const url = 'https://export.arxiv.org/api/query?search_query=cat:cs.CR+AND+(LLM+OR+language+model+OR+prompt+injection+OR+jailbreak+OR+adversarial)&sortBy=submittedDate&sortOrder=descending&max_results=15';
+    const response = await axios.get(url, { timeout: 9000 });
     const xml = response.data || '';
 
-    // Fast regex extraction of arXiv entry blocks
     const entryMatches = xml.match(/<entry>[\s\S]*?<\/entry>/g) || [];
     const candidates = [];
 
@@ -68,7 +76,7 @@ async function fetchArXiv() {
 
       const title = titleMatch ? titleMatch[1].replace(/\s+/g, ' ').trim() : '';
       const rawUrl = idMatch ? idMatch[1].trim() : '';
-      const snippet = summaryMatch ? summaryMatch[1].replace(/\s+/g, ' ').trim().substring(0, 300) : '';
+      const snippet = summaryMatch ? summaryMatch[1].replace(/\s+/g, ' ').trim().substring(0, 700) : '';
       const publishedAt = publishedMatch ? publishedMatch[1].trim() : new Date().toISOString();
 
       if (!title || !rawUrl) continue;
@@ -76,7 +84,7 @@ async function fetchArXiv() {
       candidates.push({
         title,
         url: rawUrl,
-        snippet: snippet + '...',
+        snippet,
         source: 'arXiv',
         publishedAt,
       });
@@ -89,51 +97,201 @@ async function fetchArXiv() {
 }
 
 /**
- * Discover new candidate topics across live sources and deduplicate against seen_topics DB table.
- * @param {string} agentId - Persona agent ID (default 'sable')
- * @returns {Promise<Array<{title: string, url: string, snippet: string, source: string, publishedAt: string}>>}
+ * 3. GitHub Security Advisories (GHSA) — real supply-chain & AI framework CVEs
+ */
+async function fetchGitHubAdvisories() {
+  try {
+    const resp = await axios.get('https://api.github.com/advisories?per_page=25', {
+      timeout: 6000,
+      headers: { 'User-Agent': 'Sable-SecurityBot/1.0', Accept: 'application/vnd.github+json' },
+    });
+    const list = Array.isArray(resp.data) ? resp.data : [];
+    const candidates = [];
+
+    for (const adv of list) {
+      const pkgText = (adv.vulnerabilities || []).map(v => v.package?.name || '').join(' ');
+      const blob = `${adv.summary || ''} ${adv.description || ''} ${pkgText}`;
+      if (!AI_SEC_REGEX.test(blob)) continue;
+
+      const title = `[${adv.ghsa_id}${adv.cve_id ? ` / ${adv.cve_id}` : ''}] ${adv.summary || 'Security Advisory'}`;
+      candidates.push({
+        title: title.trim(),
+        url: adv.html_url || `https://github.com/advisories/${adv.ghsa_id}`,
+        snippet: `Severity: ${(adv.severity || 'unknown').toUpperCase()} | Packages: ${pkgText || 'N/A'} — ${(adv.description || adv.summary || '').replace(/\s+/g, ' ').substring(0, 500)}`,
+        source: 'GHSA',
+        publishedAt: adv.published_at || new Date().toISOString(),
+      });
+    }
+    return candidates;
+  } catch (err) {
+    console.error(`[DISCOVERY WARN] GHSA fetch failed: ${err.message}`);
+    return [];
+  }
+}
+
+/**
+ * 4. GitHub PoC & AI Security Repositories
+ */
+async function fetchGitHubSecurityRepos() {
+  try {
+    const url = 'https://api.github.com/search/repositories?q=(prompt-injection+OR+llm-security+OR+jailbreak+OR+mcp-security+OR+rag-poisoning)&sort=updated&order=desc&per_page=8';
+    const resp = await axios.get(url, {
+      timeout: 6000,
+      headers: { 'User-Agent': 'Sable-SecurityBot/1.0', Accept: 'application/vnd.github+json' },
+    });
+    const items = resp.data?.items || [];
+    return items
+      .filter(r => r.html_url && r.full_name && (r.stargazers_count || 0) >= 3)
+      .map(r => ({
+        title: `GitHub PoC/Tool: ${r.full_name} — ${(r.description || 'AI Security Repository').substring(0, 120)}`,
+        url: r.html_url,
+        snippet: `Stars: ${r.stargazers_count} | Topics: ${(r.topics || []).join(', ')} — ${r.description || ''}`,
+        source: 'GitHub',
+        publishedAt: r.pushed_at || r.updated_at || new Date().toISOString(),
+      }));
+  } catch (err) {
+    console.error(`[DISCOVERY WARN] GitHub repos fetch failed: ${err.message}`);
+    return [];
+  }
+}
+
+/**
+ * 5. NVD CVE 2.0 API (LLM vulnerabilities)
+ */
+async function fetchNvdCves() {
+  try {
+    const url = 'https://services.nvd.nist.gov/rest/json/cves/2.0?keywordSearch=LLM&resultsPerPage=8';
+    const resp = await axios.get(url, {
+      timeout: 6000,
+      headers: { 'User-Agent': 'Sable-SecurityBot/1.0' },
+    });
+    const vulns = resp.data?.vulnerabilities || [];
+    const candidates = [];
+
+    for (const v of vulns) {
+      const cve = v.cve;
+      if (!cve?.id) continue;
+      const descObj = (cve.descriptions || []).find(d => d.lang === 'en') || cve.descriptions?.[0];
+      const desc = (descObj?.value || '').replace(/\s+/g, ' ').trim();
+      if (!desc) continue;
+
+      candidates.push({
+        title: `${cve.id}: ${desc.substring(0, 120)}${desc.length > 120 ? '…' : ''}`,
+        url: `https://nvd.nist.gov/vuln/detail/${cve.id}`,
+        snippet: desc.substring(0, 600),
+        source: 'NVD-CVE',
+        publishedAt: cve.published || new Date().toISOString(),
+      });
+    }
+    return candidates;
+  } catch (err) {
+    console.error(`[DISCOVERY WARN] NVD CVE fetch failed: ${err.message}`);
+    return [];
+  }
+}
+
+/**
+ * 6. Security Research Lab Blogs (Trail of Bits RSS)
+ */
+async function fetchSecurityBlogs() {
+  try {
+    const resp = await axios.get('https://blog.trailofbits.com/feed/', {
+      timeout: 6000,
+      responseType: 'text',
+      headers: { 'User-Agent': 'Sable-SecurityBot/1.0' },
+    });
+    const xml = String(resp.data || '');
+    const items = xml.match(/<item>[\s\S]*?<\/item>/g) || [];
+    const candidates = [];
+
+    for (const item of items.slice(0, 15)) {
+      const titleMatch = item.match(/<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/);
+      const linkMatch = item.match(/<link>([\s\S]*?)<\/link>/);
+      const descMatch = item.match(/<description>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/description>/);
+      const pubMatch = item.match(/<pubDate>([\s\S]*?)<\/pubDate>/);
+
+      const title = titleMatch ? titleMatch[1].replace(/\s+/g, ' ').trim() : '';
+      const link = linkMatch ? linkMatch[1].trim() : '';
+      const desc = descMatch ? descMatch[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim() : '';
+      if (!title || !link || !AI_SEC_REGEX.test(`${title} ${desc}`)) continue;
+
+      candidates.push({
+        title: `Trail of Bits: ${title}`,
+        url: link,
+        snippet: desc.substring(0, 500),
+        source: 'TrailOfBits',
+        publishedAt: pubMatch ? new Date(pubMatch[1]).toISOString() : new Date().toISOString(),
+      });
+    }
+    return candidates;
+  } catch (err) {
+    console.error(`[DISCOVERY WARN] Security blog RSS fetch failed: ${err.message}`);
+    return [];
+  }
+}
+
+/**
+ * Discover fresh candidate topics across 6 live sources and deduplicate via 72h sliding window.
  */
 async function discover(agentId = 'sable') {
-  console.log(`[DISCOVERY] Fetching live candidates for agent "${agentId}"...`);
+  console.log(`[DISCOVERY] Fetching live candidates across 6 sources for agent "${agentId}"...`);
 
-  const [hnTopics, arxivTopics] = await Promise.all([
-    fetchHackerNews(),
+  const [arxivTopics, hnTopics, ghsaTopics, ghRepos, nvdCves, blogTopics] = await Promise.all([
     fetchArXiv(),
+    fetchHackerNews(),
+    fetchGitHubAdvisories(),
+    fetchGitHubSecurityRepos(),
+    fetchNvdCves(),
+    fetchSecurityBlogs(),
   ]);
 
-  const rawCandidates = [...hnTopics, ...arxivTopics];
-  console.log(`[DISCOVERY] Fetched ${rawCandidates.length} total raw candidates (${hnTopics.length} HN, ${arxivTopics.length} arXiv).`);
+  console.log(
+    `[DISCOVERY] Raw counts — arXiv:${arxivTopics.length} HN:${hnTopics.length} GHSA:${ghsaTopics.length} GitHub:${ghRepos.length} NVD:${nvdCves.length} Blogs:${blogTopics.length}`
+  );
+
+  // Interleave across all active sources so every batch mixes papers, advisories, PoCs & news
+  const streams = [arxivTopics, ghsaTopics, nvdCves, ghRepos, hnTopics, blogTopics];
+  const rawCandidates = [];
+  const maxLen = Math.max(...streams.map(s => s.length), 0);
+  for (let i = 0; i < maxLen; i++) {
+    for (const s of streams) {
+      if (i < s.length) rawCandidates.push(s[i]);
+    }
+  }
 
   const db = getDb();
+  const cutoffIso = new Date(Date.now() - 72 * 60 * 60 * 1000).toISOString();
+
+  // Prune entries older than the 72-hour sliding window
+  try {
+    db.prepare('DELETE FROM seen_topics WHERE agent_id = ? AND first_seen_at < ?').run(agentId, cutoffIso);
+  } catch (_e) {}
+
   const freshCandidates = [];
+  const seenBatchUrls = new Set();
 
   for (const candidate of rawCandidates) {
+    if (!candidate.url || seenBatchUrls.has(candidate.url)) continue;
+    seenBatchUrls.add(candidate.url);
+
     const fingerprint = createFingerprint(candidate.title);
 
-    // 1. Check exact URL match
-    const urlMatch = db.prepare('SELECT id FROM seen_topics WHERE agent_id = ? AND url = ?').get(agentId, candidate.url);
-    if (urlMatch) {
-      continue;
-    }
+    const urlMatch = db.prepare('SELECT id FROM seen_topics WHERE agent_id = ? AND url = ? AND first_seen_at >= ?').get(agentId, candidate.url, cutoffIso);
+    if (urlMatch) continue;
 
-    // 2. Check title fingerprint match
-    const fpMatch = db.prepare('SELECT id FROM seen_topics WHERE agent_id = ? AND fingerprint = ?').get(agentId, fingerprint);
-    if (fpMatch) {
-      continue;
-    }
+    const fpMatch = db.prepare('SELECT id FROM seen_topics WHERE agent_id = ? AND fingerprint = ? AND first_seen_at >= ?').get(agentId, fingerprint, cutoffIso);
+    if (fpMatch) continue;
 
     candidate.fingerprint = fingerprint;
     freshCandidates.push(candidate);
   }
 
-  console.log(`[DISCOVERY] ${freshCandidates.length} new candidates remaining after deduplication.`);
+  console.log(`[DISCOVERY] ${freshCandidates.length} new candidates remaining after 72h deduplication.`);
   return freshCandidates;
 }
 
 /**
  * Mark a set of topics as seen in the database.
- * @param {string} agentId
- * @param {Array<{url: string, title: string, fingerprint?: string}>} topics
  */
 function markTopicsSeen(agentId = 'sable', topics = []) {
   if (!topics || topics.length === 0) return;
@@ -145,11 +303,11 @@ function markTopicsSeen(agentId = 'sable', topics = []) {
     const id = `seen_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`;
     try {
       db.prepare(`
-        INSERT INTO seen_topics (id, agent_id, url, title, fingerprint, first_seen_at)
+        INSERT OR REPLACE INTO seen_topics (id, agent_id, url, title, fingerprint, first_seen_at)
         VALUES (?, ?, ?, ?, ?, ?)
       `).run(id, agentId, topic.url, topic.title, fingerprint, now);
     } catch (_err) {
-      // Ignore duplicate insert errors if already logged
+      // Ignore duplicate insert errors
     }
   }
 }
@@ -159,5 +317,9 @@ module.exports = {
   markTopicsSeen,
   fetchHackerNews,
   fetchArXiv,
+  fetchGitHubAdvisories,
+  fetchGitHubSecurityRepos,
+  fetchNvdCves,
+  fetchSecurityBlogs,
   createFingerprint,
 };

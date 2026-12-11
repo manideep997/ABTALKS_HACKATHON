@@ -26,34 +26,21 @@ function openDatabase() {
     fs.mkdirSync(DB_DIR, { recursive: true });
   }
 
-  // Try better-sqlite3 first (works on Railway Node 18 Linux)
-  try {
-    const BetterSQLite = require('better-sqlite3');
-    const d = new BetterSQLite(DB_PATH);
-    d.pragma('journal_mode = WAL');
-    d.pragma('foreign_keys = ON');
-    console.log(`[DB] SQLite ready (better-sqlite3) at: ${DB_PATH}`);
-    // Wrap to match the exec() interface used elsewhere
-    return {
-      exec: (sql) => d.exec(sql),
-      prepare: (sql) => d.prepare(sql),
-      _raw: d,
-    };
-  } catch (e1) {
-    if (e1.code !== 'MODULE_NOT_FOUND') throw e1;
-  }
-
-  // Fallback: node:sqlite built-in (Node 22.5+, used in local dev)
+  // Use node:sqlite built-in (Node 22.5+, available on Node 24)
   try {
     const { DatabaseSync } = require('node:sqlite');
     const d = new DatabaseSync(DB_PATH);
     try { d.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;'); } catch (_) {}
     console.log(`[DB] SQLite ready (node:sqlite) at: ${DB_PATH}`);
-    return d;
+    // Wrap to match the same interface as better-sqlite3
+    return {
+      exec: (sql) => d.exec(sql),
+      prepare: (sql) => d.prepare(sql),
+      _raw: d,
+    };
   } catch (e2) {
     throw new Error(
-      `No SQLite driver available. Install better-sqlite3 (npm i better-sqlite3) ` +
-      `or upgrade to Node 22.5+. Details: ${e2.message}`
+      `node:sqlite not available. Upgrade to Node 22.5+. Details: ${e2.message}`
     );
   }
 }
@@ -107,6 +94,10 @@ function initSchema() {
       score      INTEGER NOT NULL,
       scored_at  TEXT NOT NULL
     );
+
+    CREATE INDEX IF NOT EXISTS idx_posts_agent_time ON posts(agent_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_rejected_agent_time ON rejected_topics(agent_id, scored_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_seen_agent_time ON seen_topics(agent_id, first_seen_at);
 
     INSERT OR IGNORE INTO agents (id, name, domain, voice_notes, created_at)
     VALUES ('sable', 'Sable', 'AI & LLM Security Research', 'Skeptical, precise, and technically authoritative.', '2026-08-08T00:00:00.000Z');

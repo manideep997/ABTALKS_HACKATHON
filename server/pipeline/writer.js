@@ -20,7 +20,7 @@ function getNvidiaClient() {
 
 function getAgentRouterClient() {
   return new OpenAI({
-    baseURL: 'https://agentrouter.org/v1',
+    baseURL: 'https://openrouter.ai/api/v1',
     apiKey: config.OPENROUTER_API_KEY,
   });
 }
@@ -54,10 +54,15 @@ async function generatePost(candidate, rollingMemory = [], agentId = 'sable') {
       ? rollingMemory.map((m, i) => `Post #${i + 1}: "${m.text.substring(0, 80)}..."`).join('\n')
       : 'No recent posts yet.';
 
+    const extraContext = candidate.fetchedContent && candidate.fetchedContent.trim()
+      ? `\nFull Extracted Content / Abstract:\n${candidate.fetchedContent.trim().substring(0, 1600)}`
+      : '';
+
     const promptText = `
 Title: "${candidate.title}"
 URL: ${candidate.url}
-Snippet: "${candidate.snippet || ''}"
+Source: ${candidate.source || 'Research'}
+Snippet: "${candidate.snippet || ''}"${extraContext}
 
 Recent posts (avoid repetition):
 ${memoryText}
@@ -99,34 +104,50 @@ ${memoryText}
             const res = await ai.models.generateContent({
               model: 'gemini-2.0-flash',
               contents: `${SYSTEM_PROMPT}\n\n${promptText}`,
-              config: { responseMimeType: 'application/json' },
+              generationConfig: { responseMimeType: 'application/json' },
             });
-            responseText = res.text || '';
+            responseText = (res.text || res.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
           } catch (genAiErr) {
             console.warn(`[WRITER WARN] Google AI Studio failed (${genAiErr.message}) — trying OpenRouter.`);
           }
         }
 
-        // PATH 3: AgentRouter fallback (supports GPT + Claude)
+        // PATH 3: OpenRouter (primary configured model, auto-fallback to openai/gpt-4o-mini)
         if (!responseText && config.OPENROUTER_API_KEY) {
-          console.log(`[WRITER] Generating via AgentRouter (gpt-4o-mini)... (Attempt ${attempt}/3)`);
+          const primaryModel = config.GEMINI_MODEL || 'openai/gpt-4o-mini';
+          const modelsToTry = primaryModel === 'openai/gpt-4o-mini'
+            ? ['openai/gpt-4o-mini']
+            : [primaryModel, 'openai/gpt-4o-mini'];
+
           const arClient = getAgentRouterClient();
-          const completion = await arClient.chat.completions.create({
-            model: 'gpt-4o-mini',
-            messages: [
-              { role: 'system', content: SYSTEM_PROMPT },
-              { role: 'user', content: promptText },
-            ],
-            temperature: 0.7,
-            max_tokens: 1024,
-          });
-          if (!completion?.choices?.length) {
-            throw new Error(`AgentRouter returned no choices. Response: ${JSON.stringify(completion).substring(0, 200)}`);
+          let lastModelErr = null;
+
+          for (const modelName of modelsToTry) {
+            try {
+              console.log(`[WRITER] Generating via OpenRouter (${modelName})... (Attempt ${attempt}/3)`);
+              const completion = await arClient.chat.completions.create({
+                model: modelName,
+                messages: [
+                  { role: 'system', content: SYSTEM_PROMPT },
+                  { role: 'user', content: promptText },
+                ],
+                temperature: 0.7,
+                max_tokens: 1024,
+              });
+              if (!completion?.choices?.length) {
+                throw new Error(`OpenRouter returned no choices for ${modelName}`);
+              }
+              const raw = completion.choices[0]?.message?.content?.trim() || '';
+              const jsonMatch = raw.match(/\{[\s\S]*\}/);
+              responseText = jsonMatch ? jsonMatch[0] : raw;
+              if (responseText) break;
+            } catch (mErr) {
+              lastModelErr = mErr;
+              console.warn(`[WRITER WARN] Model ${modelName} failed (${mErr.message}) — falling back if available.`);
+            }
           }
-          responseText = completion.choices[0]?.message?.content?.trim() || '';
-          // Robust JSON extraction — handle wrapped or partial responses
-          const jsonMatch = responseText.match(/{[\s\S]*}/);
-          if (jsonMatch) responseText = jsonMatch[0];
+
+          if (!responseText && lastModelErr) throw lastModelErr;
         }
 
         if (responseText) break;
@@ -146,7 +167,14 @@ ${memoryText}
 
     if (!responseText) throw new Error('All inference paths failed — no response received.');
 
-    const parsed = JSON.parse(responseText);
+    let parsed;
+    try {
+      parsed = JSON.parse(responseText);
+    } catch (_) {
+      const m = responseText.match(/\{[\s\S]*\}/);
+      if (!m) throw new Error(`No JSON found in writer response: ${responseText.substring(0, 200)}`);
+      parsed = JSON.parse(m[0]);
+    }
 
     const post = {
       id: uuidv4(),

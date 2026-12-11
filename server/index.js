@@ -8,6 +8,7 @@ const cors = require('cors');
 const path = require('path');
 const OpenAI = require('openai');
 const { getDb } = require('./db/database');
+const { startScheduler, runCycle } = require('./pipeline/scheduler');
 
 const app = express();
 const isVercel = !!process.env.VERCEL;
@@ -34,7 +35,7 @@ async function start() {
   if (!config.ALLOW_MOCK_MODE && !isVercel) {
     try {
       const client = new OpenAI({
-        baseURL: 'https://agentrouter.org/v1',
+        baseURL: 'https://openrouter.ai/api/v1',
         apiKey: config.OPENROUTER_API_KEY,
       });
 
@@ -56,10 +57,21 @@ async function start() {
     }
   }
 
-  // 4. Bind port (only in non-serverless environments)
+  // 4. Bind port & start autonomous scheduler (only in non-serverless environments)
   if (!isVercel) {
+    startScheduler();
     app.listen(config.PORT, () => {
       console.log(`[INIT] Sable server listening on http://localhost:${config.PORT}`);
+      try {
+        const db = getDb();
+        const row = db.prepare('SELECT COUNT(id) as cnt FROM posts WHERE agent_id = ?').get(config.PERSONA.id);
+        if (!row || row.cnt === 0) {
+          console.log('[INIT] Feed empty — triggering initial autonomous scan cycle...');
+          runCycle(config.PERSONA.id).catch(e => console.error('[INIT] Initial cycle error:', e.message));
+        }
+      } catch (e) {
+        console.error('[INIT] Could not check initial posts:', e.message);
+      }
     });
   }
 }

@@ -9,7 +9,7 @@ const { runCycle, startScheduler, getSchedulerState } = require('../pipeline/sch
 const { judgeCandidates } = require('../pipeline/judgment');
 const { getRollingMemory } = require('../pipeline/memory');
 const { generatePost } = require('../pipeline/writer');
-const { fetchWebContent, resolveTitleToUrl } = require('../utils/webFetcher');
+const { fetchWebContent, resolveTitleToUrl, normalizeArxivUrl } = require('../utils/webFetcher');
 
 /**
  * POST /api/agent/init
@@ -100,22 +100,106 @@ router.get('/feed', (req, res) => {
 });
 
 /**
+ * Helper: collect posts, rejections, and stats for an agent in one snapshot
+ * (avoids Vercel multi-container split-brain across parallel GET requests).
+ */
+function getAgentSnapshot(db, agentId) {
+  const state = getSchedulerState();
+
+  const postRows = db.prepare(`
+    SELECT id, agent_id, created_at, text, rationale, sources_json, topic_tags_json, is_mock
+    FROM posts
+    WHERE agent_id = ?
+    ORDER BY created_at DESC
+  `).all(agentId);
+
+  const posts = postRows.map(row => {
+    let sources = [];
+    let topicTags = [];
+    try { sources = JSON.parse(row.sources_json || '[]'); } catch (_e) {}
+    try { topicTags = JSON.parse(row.topic_tags_json || '[]'); } catch (_e) {}
+    return {
+      id: row.id,
+      createdAt: row.created_at,
+      text: row.text || '',
+      rationale: row.rationale || '',
+      sources: Array.isArray(sources) ? sources : [],
+      agentId: row.agent_id,
+      topicTags,
+      isMock: row.is_mock === 1,
+    };
+  });
+
+  const rejections = db.prepare(`
+    SELECT id, title, url, reason, score, scored_at
+    FROM rejected_topics
+    WHERE agent_id = ?
+    ORDER BY scored_at DESC
+    LIMIT 30
+  `).all(agentId);
+
+  const counts = db.prepare(`
+    SELECT
+      COUNT(id) as total,
+      SUM(CASE WHEN is_mock = 0 THEN 1 ELSE 0 END) as real_posts,
+      SUM(CASE WHEN is_mock = 1 THEN 1 ELSE 0 END) as mock_posts
+    FROM posts
+    WHERE agent_id = ?
+  `).get(agentId);
+
+  const rejCount = db.prepare(`
+    SELECT COUNT(id) as total FROM rejected_topics WHERE agent_id = ?
+  `).get(agentId);
+
+  return {
+    posts,
+    rejections,
+    stats: {
+      total_posts: counts ? (counts.total || 0) : 0,
+      real_llm_posts: counts ? (counts.real_posts || 0) : 0,
+      mock_posts: counts ? (counts.mock_posts || 0) : 0,
+      total_rejected: rejCount ? (rejCount.total || 0) : 0,
+      scheduler_status: state.schedulerStatus,
+      last_cycle_at: state.lastCycleAt,
+      last_cycle_result: state.lastCycleResult,
+      is_cycle_running: state.isCycleRunning,
+    },
+  };
+}
+
+/**
+ * GET /api/agent/state?agentId=<id>
+ * Unified snapshot returning { posts, rejections, stats } in a single call.
+ */
+router.get('/state', (req, res) => {
+  const db = getDb();
+  const agentId = req.query.agentId || config.PERSONA.id;
+  try {
+    return res.json(getAgentSnapshot(db, agentId));
+  } catch (err) {
+    console.error(`[API ERROR] /state failed: ${err.message}`);
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+/**
  * POST /api/agent/tick
  * Manually triggers one autonomous pipeline cycle.
  */
 router.post('/tick', async (req, res) => {
-  const agentId = req.query.agentId || req.body.agentId || config.PERSONA.id;
+  const agentId = req.query.agentId || (req.body || {}).agentId || config.PERSONA.id;
   const state = getSchedulerState();
+  const db = getDb();
 
   if (state.isCycleRunning) {
     console.log('[API] /tick request rejected: cycle already running.');
-    return res.json({ status: 'skipped', reason: 'cycle_already_in_progress' });
+    return res.json({ status: 'skipped', reason: 'cycle_already_in_progress', snapshot: getAgentSnapshot(db, agentId) });
   }
 
   try {
     console.log('[API] /tick manually triggering runCycle...');
     const outcome = await runCycle(agentId);
-    return res.json({ status: 'completed', outcome });
+    return res.json({ status: 'completed', outcome, snapshot: getAgentSnapshot(db, agentId) });
   } catch (err) {
     console.error(`[API ERROR] /tick failed: ${err.message}`);
     return res.status(500).json({ error: err.message });
@@ -182,71 +266,104 @@ router.get('/stats', (req, res) => {
   }
 });
 
+function extractCanonicalTitle(content, fallbackTitle) {
+  if (content) {
+    const m = content.match(/^(?:Paper Title|Title|GitHub Repository|Advisory):\s*(.+)$/im);
+    if (m && m[1]) {
+      const cleaned = m[1].replace(/^Title:\s*/i, '').trim();
+      if (cleaned.length > 3 && !/^https?:\/\//i.test(cleaned)) return cleaned;
+    }
+  }
+  return fallbackTitle || '';
+}
+
+function snippetMatchesContent(snippet, content) {
+  if (!snippet || !content) return false;
+  const norm = s => s.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+  const ns = norm(snippet);
+  const nc = norm(content);
+  if (!ns || !nc) return false;
+  if (nc.includes(ns.slice(0, Math.min(80, ns.length)))) return true;
+  const words = ns.split(' ').filter(w => w.length > 4);
+  if (words.length === 0) return true;
+  const hits = words.filter(w => nc.includes(w)).length;
+  return (hits / words.length) >= 0.55;
+}
+
 /**
  * POST /api/agent/simulate
- * Handles 3 cases:
- *  1. Title only         — resolves URL via OpenAlex/Semantic Scholar, falls back to title-only context
- *  2. Title + URL        — fetches content from the URL directly
- *  3. Title + URL + Abstract — uses abstract directly, skips web fetch
+ * Handles all input combinations consistently:
+ *  1. URL only               — fetches paper, extracts canonical title + content
+ *  2. Title only             — resolves canonical URL, fetches paper content
+ *  3. Title + URL            — normalizes URL, fetches canonical paper content
+ *  4. Title + URL + Abstract — normalizes & fetches paper content; avoids duplicate abstract skew
  */
 router.post('/simulate', async (req, res) => {
-  const { title, snippet, url } = req.body || {};
-  if (!title || !title.trim()) {
-    return res.status(400).json({ error: 'Missing required field: title' });
+  const rawBody = req.body || {};
+  let userTitle = (rawBody.title || '').trim();
+  let rawUrl = (rawBody.url || '').trim();
+  const userSnippet = (rawBody.snippet || '').trim();
+
+  // Handle user pasting a URL into the Title box when URL box is empty
+  if (!rawUrl && /^https?:\/\//i.test(userTitle)) {
+    rawUrl = userTitle;
+    userTitle = '';
   }
 
-  const agentId = req.query.agentId || req.body.agentId || config.PERSONA.id;
-  let targetUrl = url && url.trim().startsWith('http') ? url.trim() : null;
-  let fetchedContent = null;
+  if (!userTitle && !rawUrl) {
+    return res.status(400).json({ error: 'Provide at least a Paper Title or a Direct URL.' });
+  }
 
-  // CASE 3: Title + URL + Abstract — use abstract directly, skip web fetch
-  if (targetUrl && snippet && snippet.trim()) {
-    console.log(`[SIMULATE] Case 3: title + URL + abstract — using abstract directly.`);
-    fetchedContent = `Paper Title: ${title.trim()}\nAbstract: ${snippet.trim()}`;
-  }
-  // CASE 2: Title + URL — fetch from the URL
-  else if (targetUrl) {
-    console.log(`[SIMULATE] Case 2: title + URL — fetching from: ${targetUrl}`);
-    fetchedContent = await fetchWebContent(targetUrl, title.trim()).catch(e => {
-      console.log(`[SIMULATE] Web fetch failed: ${e.message}`);
-      return null;
-    });
-  }
-  // CASE 1: Title only — resolve URL then fetch, or proceed with title context alone
-  else {
-    console.log(`[SIMULATE] Case 1: title only — resolving via OpenAlex/Semantic Scholar...`);
+  const agentId = req.query.agentId || rawBody.agentId || config.PERSONA.id;
+  let targetUrl = rawUrl && /^https?:\/\//i.test(rawUrl) ? normalizeArxivUrl(rawUrl) : null;
+  let webContent = '';
+
+  // Resolve URL from title if only title was supplied
+  if (!targetUrl && userTitle) {
+    console.log(`[SIMULATE] Resolving title via OpenAlex/Semantic Scholar: "${userTitle}"`);
     try {
-      targetUrl = await resolveTitleToUrl(title.trim());
+      const resolved = await resolveTitleToUrl(userTitle);
+      if (resolved) targetUrl = normalizeArxivUrl(resolved);
     } catch (e) {
       console.log(`[SIMULATE] Title resolution error: ${e.message}`);
     }
+  }
 
-    if (targetUrl) {
-      console.log(`[SIMULATE] Resolved title to: ${targetUrl}`);
-      fetchedContent = await fetchWebContent(targetUrl, title.trim()).catch(e => {
-        console.log(`[SIMULATE] Web fetch failed: ${e.message}`);
-        return null;
-      });
-    } else {
-      // Could not resolve URL — proceed with title as context (don't 404)
-      console.log(`[SIMULATE] Could not resolve URL — proceeding with title-only context.`);
-      targetUrl = `https://scholar.google.com/scholar?q=${encodeURIComponent(title.trim())}`;
-      fetchedContent = `Paper Title: ${title.trim()}\n(No URL provided or resolved — evaluation based on title context only.)`;
+  // Always fetch canonical web content whenever we have a URL
+  if (targetUrl) {
+    console.log(`[SIMULATE] Fetching canonical content from: ${targetUrl}`);
+    webContent = (await fetchWebContent(targetUrl, userTitle).catch(e => {
+      console.log(`[SIMULATE] Web fetch failed: ${e.message}`);
+      return '';
+    })) || '';
+  }
+
+  const canonicalTitle = extractCanonicalTitle(webContent, userTitle || targetUrl);
+
+  // Build canonical evaluation context so URL-only, Title+URL, and Title+URL+Abstract produce consistent input
+  let fetchedContent = '';
+  let effectiveSnippet = '';
+
+  if (webContent && webContent.trim().length > 60) {
+    fetchedContent = webContent.trim();
+    // Only append userSnippet if it adds genuinely new/custom information not already in the fetched abstract
+    if (userSnippet && !snippetMatchesContent(userSnippet, fetchedContent)) {
+      fetchedContent += `\nAdditional Abstract Context: ${userSnippet}`;
+      effectiveSnippet = userSnippet;
     }
-  }
-
-  // If snippet provided as extra context but no fetchedContent yet, use it
-  if (!fetchedContent && snippet && snippet.trim()) {
-    fetchedContent = `Paper Title: ${title.trim()}\nAbstract: ${snippet.trim()}`;
-  }
-
-  if (fetchedContent) {
-    console.log(`[SIMULATE] Context length: ${fetchedContent.length} chars.`);
+  } else if (userSnippet) {
+    fetchedContent = `Paper Title: ${canonicalTitle}\nAbstract: ${userSnippet}`;
+    effectiveSnippet = userSnippet;
+  } else {
+    if (!targetUrl) {
+      targetUrl = `https://scholar.google.com/scholar?q=${encodeURIComponent(canonicalTitle)}`;
+    }
+    fetchedContent = `Paper Title: ${canonicalTitle}\n(No URL content resolved — evaluation based on title context only.)`;
   }
 
   const candidate = {
-    title: title.trim(),
-    snippet: (snippet || '').trim(),
+    title: canonicalTitle,
+    snippet: effectiveSnippet,
     url: targetUrl,
     source: 'Simulation',
     publishedAt: new Date().toISOString(),
@@ -272,15 +389,18 @@ router.post('/simulate', async (req, res) => {
       if (writeResult.success) post = writeResult.post;
     }
 
+    const db = getDb();
     return res.json({
       verdict: judgment.verdict,
       score: typeof judgment.final_score === 'number' ? judgment.final_score : judgment.score,
       criteria: judgment.criteria || null,
       reason: judgment.reason || 'No reason returned.',
       topicTags: judgment.topicTags || [],
+      resolvedTitle: canonicalTitle,
       resolvedUrl: targetUrl,
       fetchedContent: fetchedContent ? fetchedContent.substring(0, 500) : null,
       post: post || null,
+      snapshot: getAgentSnapshot(db, agentId),
     });
   } catch (err) {
     console.error(`[API ERROR] /simulate failed: ${err.message}`);
@@ -319,29 +439,70 @@ router.get('/api-key', (req, res) => {
  * POST /api/agent/fetch-content
  * Fetches paper web content server-side (no CORS issues) and returns it to the browser.
  * Body: { title, url? }
+ *
+ * Priority:
+ *  1. User-provided URL → direct scrape
+ *  2. Title → resolve via OpenAlex/Semantic Scholar → scrape
+ *  3. Title → Semantic Scholar API (returns real abstract, no scraping)
+ *  4. Title-only fallback (never Google Scholar — it returns UI garbage)
  */
 router.post('/fetch-content', async (req, res) => {
   const { title, url } = req.body || {};
   if (!title) return res.status(400).json({ error: 'title required' });
 
+  const axios = require('axios');
   let targetUrl = url && url.trim().startsWith('http') ? url.trim() : null;
   let fetchedContent = null;
 
+  // PATH 1 & 2: URL provided OR resolve title → scrape
   if (!targetUrl) {
     try { targetUrl = await resolveTitleToUrl(title.trim()); } catch (_) {}
-    if (!targetUrl) {
-      targetUrl = `https://scholar.google.com/scholar?q=${encodeURIComponent(title.trim())}`;
+  }
+
+  if (targetUrl) {
+    try {
+      fetchedContent = await fetchWebContent(targetUrl, title.trim());
+      // Discard if we got Google Scholar / search engine UI garbage
+      if (fetchedContent && /google scholar|scholar\.google|search results|sign in|enable javascript/i.test(fetchedContent.substring(0, 500))) {
+        console.log('[FETCH-CONTENT] Discarding Google Scholar / search page scrape.');
+        fetchedContent = null;
+      }
+    } catch (e) {
+      console.log(`[FETCH-CONTENT] URL scrape failed: ${e.message}`);
     }
   }
 
-  try {
-    fetchedContent = await fetchWebContent(targetUrl, title.trim());
-  } catch (e) {
-    console.log(`[FETCH-CONTENT] Failed: ${e.message}`);
+  // PATH 3: Semantic Scholar API — returns real title + abstract without scraping
+  if (!fetchedContent) {
+    try {
+      const s2Url = `https://api.semanticscholar.org/graph/v1/paper/search?query=${encodeURIComponent(title.trim())}&limit=1&fields=title,abstract,authors,year,venue,externalIds`;
+      const s2Resp = await axios.get(s2Url, { timeout: 7000, headers: { 'User-Agent': 'Sable-Bot/1.0' } });
+      const paper = s2Resp.data?.data?.[0];
+      if (paper && paper.title) {
+        const authors = (paper.authors || []).slice(0, 5).map(a => a.name).join(', ');
+        const lines = [
+          `Paper Title: ${paper.title}`,
+          authors ? `Authors: ${authors}` : '',
+          paper.year ? `Year: ${paper.year}` : '',
+          paper.venue ? `Venue: ${paper.venue}` : '',
+          paper.abstract ? `Abstract: ${paper.abstract}` : '',
+        ].filter(Boolean);
+        if (lines.length > 1) {
+          fetchedContent = lines.join('\n');
+          if (!targetUrl && paper.externalIds?.ArXiv) {
+            targetUrl = `https://arxiv.org/abs/${paper.externalIds.ArXiv}`;
+          }
+          console.log(`[FETCH-CONTENT] Semantic Scholar API returned ${fetchedContent.length} chars.`);
+        }
+      }
+    } catch (e) {
+      console.log(`[FETCH-CONTENT] Semantic Scholar API failed: ${e.message}`);
+    }
   }
 
+  // PATH 4: Title-only fallback — never use Google Scholar
   if (!fetchedContent) {
-    fetchedContent = `Paper Title: ${title.trim()}\n(Could not fetch paper content — evaluation based on title only.)`;
+    fetchedContent = `Paper Title: ${title.trim()}\n(No full content available — evaluate based on title and domain knowledge.)`;
   }
 
   return res.json({ targetUrl, fetchedContent });

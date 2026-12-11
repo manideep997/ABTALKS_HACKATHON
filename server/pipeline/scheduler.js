@@ -6,6 +6,7 @@ const { discover, markTopicsSeen } = require('./discovery');
 const { judgeCandidates } = require('./judgment');
 const { getRollingMemory } = require('./memory');
 const { generatePost } = require('./writer');
+const { fetchWebContent } = require('../utils/webFetcher');
 
 // Shared concurrency lock & telemetry state
 let isCycleRunning = false;
@@ -59,9 +60,25 @@ async function runCycle(agentId = 'sable') {
       return { success: true, result: 'skipped_no_candidates' };
     }
 
-    // 2. Editorial Judgment
-    // Batch size of 5 candidates for thorough evaluation
-    const batch = candidates.slice(0, 5);
+    // 2. Enrich top batch with real full-text/abstracts/READMEs before editorial judgment
+    const batch = candidates.slice(0, 6);
+    await Promise.allSettled(
+      batch.map(async (c) => {
+        try {
+          const content = await Promise.race([
+            fetchWebContent(c.url, c.title),
+            new Promise((resolve) => setTimeout(() => resolve(''), 4500)),
+          ]);
+          if (content && content.trim().length > 60) {
+            c.fetchedContent = content.trim();
+          }
+        } catch (_e) {
+          // Keep existing snippet if enrichment fails
+        }
+      })
+    );
+
+    // 3. Editorial Judgment
     const judgmentResponse = await judgeCandidates(batch, agentId);
 
     if (!judgmentResponse.success) {

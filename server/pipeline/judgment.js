@@ -1,8 +1,19 @@
 'use strict';
 
 const OpenAI = require('openai');
+const crypto = require('crypto');
 const config = require('../config');
 const { getDb } = require('../db/database');
+
+// Deterministic cache for identical canonical candidate inputs
+const judgmentCache = new Map();
+const MAX_JUDGMENT_CACHE = 200;
+
+function getCandidateCacheKey(c) {
+  const norm = s => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
+  const payload = `${norm(c.title)}||${norm(c.url)}||${norm(c.snippet)}||${norm((c.fetchedContent || '').substring(0, 1400))}`;
+  return crypto.createHash('sha256').update(payload).digest('hex');
+}
 
 /**
  * Editorial Judgment Engine for Sable — 4-Criteria Production Scoring Matrix
@@ -19,7 +30,7 @@ function getNvidiaClient() {
 
 function getAgentRouterClient() {
   return new OpenAI({
-    baseURL: 'https://agentrouter.org/v1',
+    baseURL: 'https://openrouter.ai/api/v1',
     apiKey: config.OPENROUTER_API_KEY,
   });
 }
@@ -56,11 +67,35 @@ async function judgeCandidates(candidates = [], agentId = 'sable') {
     return evaluateMockJudgments(candidates, agentId);
   }
 
+  if (candidates.length === 1) {
+    const cacheKey = getCandidateCacheKey(candidates[0]);
+    if (judgmentCache.has(cacheKey)) {
+      const cached = judgmentCache.get(cacheKey);
+      const clone = { ...cached, candidate: candidates[0] };
+      if (clone.verdict === 'reject') {
+        const db = getDb();
+        const rejId = `rej_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`;
+        try {
+          db.prepare(`
+            INSERT INTO rejected_topics (id, agent_id, title, url, reason, score, scored_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+          `).run(rejId, agentId, candidates[0].title, candidates[0].url, clone.reason, Math.round(clone.final_score), new Date().toISOString());
+        } catch (_e) {}
+      }
+      return { success: true, judgments: [clone], rateLimited: false };
+    }
+  }
+
   try {
     const candidateSummaryList = candidates.map((c, i) => {
-      let entry = `[Candidate #${i}]\nTitle: "${c.title}"\nSource: ${c.source}\nSnippet: "${c.snippet || 'N/A'}"`;
+      let entry = `[Candidate #${i}]\nTitle: "${c.title}"\nSource: ${c.source}`;
       if (c.fetchedContent && c.fetchedContent.trim()) {
-        entry += `\nAbstract: ${c.fetchedContent.substring(0, 1200)}`;
+        entry += `\nContent:\n${c.fetchedContent.trim().substring(0, 1400)}`;
+        if (c.snippet && c.snippet.trim() && !c.fetchedContent.includes(c.snippet.trim().slice(0, 40))) {
+          entry += `\nSnippet: "${c.snippet.trim()}"`;
+        }
+      } else {
+        entry += `\nSnippet: "${c.snippet || 'N/A'}"`;
       }
       return entry;
     }).join('\n\n---\n\n');
@@ -103,34 +138,51 @@ async function judgeCandidates(candidates = [], agentId = 'sable') {
             const res = await ai.models.generateContent({
               model: 'gemini-2.0-flash',
               contents: `${SYSTEM_PROMPT}\n\n${promptText}`,
-              config: { responseMimeType: 'application/json' },
+              generationConfig: { responseMimeType: 'application/json' },
             });
-            responseText = res.text || '';
+            responseText = (res.text || res.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
           } catch (genAiErr) {
             console.warn(`[JUDGMENT WARN] Google AI Studio failed (${genAiErr.message}) — trying OpenRouter.`);
           }
         }
 
-        // PATH 3: AgentRouter fallback (supports GPT + Claude)
+        // PATH 3: OpenRouter (primary configured model, auto-fallback to openai/gpt-4o-mini)
         if (!responseText && config.OPENROUTER_API_KEY) {
-          console.log(`[JUDGMENT] Submitting to AgentRouter (gpt-4o-mini)... (Attempt ${attempt}/3)`);
+          const primaryModel = config.GEMINI_MODEL || 'openai/gpt-4o-mini';
+          const modelsToTry = primaryModel === 'openai/gpt-4o-mini'
+            ? ['openai/gpt-4o-mini']
+            : [primaryModel, 'openai/gpt-4o-mini'];
+
           const arClient = getAgentRouterClient();
-          const completion = await arClient.chat.completions.create({
-            model: 'gpt-4o-mini',
-            messages: [
-              { role: 'system', content: SYSTEM_PROMPT },
-              { role: 'user', content: promptText },
-            ],
-            temperature: 0.1,
-            max_tokens: 1024,
-          });
-          if (!completion?.choices?.length) {
-            throw new Error(`AgentRouter returned no choices. Response: ${JSON.stringify(completion).substring(0, 200)}`);
+          let lastModelErr = null;
+
+          for (const modelName of modelsToTry) {
+            try {
+              console.log(`[JUDGMENT] Submitting to OpenRouter (${modelName})... (Attempt ${attempt}/3)`);
+              const completion = await arClient.chat.completions.create({
+                model: modelName,
+                messages: [
+                  { role: 'system', content: SYSTEM_PROMPT },
+                  { role: 'user', content: promptText },
+                ],
+                temperature: 0,
+                seed: 42,
+                max_tokens: 1500,
+              });
+              if (!completion?.choices?.length) {
+                throw new Error(`OpenRouter returned no choices for ${modelName}`);
+              }
+              const raw = completion.choices[0]?.message?.content?.trim() || '';
+              const jsonMatch = raw.match(/\{[\s\S]*\}/);
+              responseText = jsonMatch ? jsonMatch[0] : raw;
+              if (responseText) break;
+            } catch (mErr) {
+              lastModelErr = mErr;
+              console.warn(`[JUDGMENT WARN] Model ${modelName} failed (${mErr.message}) — falling back if available.`);
+            }
           }
-          responseText = completion.choices[0]?.message?.content?.trim() || '';
-          // Robust JSON extraction — handle wrapped or partial responses
-          const jsonMatch = responseText.match(/{[\s\S]*}/);
-          if (jsonMatch) responseText = jsonMatch[0];
+
+          if (!responseText && lastModelErr) throw lastModelErr;
         }
 
         if (responseText) break;
@@ -184,29 +236,34 @@ async function judgeCandidates(candidates = [], agentId = 'sable') {
         continue;
       }
 
-      let finalScore = typeof match.final_score === 'number' ? match.final_score : null;
-      if (finalScore === null) {
-        finalScore =
-          (match.exploit_specificity ?? 3) * 0.30 +
-          (match.ai_security_relevance ?? 3) * 0.30 +
-          (match.practitioner_value ?? 3) * 0.20 +
-          (match.technical_rigor ?? 3) * 0.20;
-      }
-      finalScore = Math.round(finalScore * 10) / 10;
+      const eSpec = Number(match.exploit_specificity ?? 3);
+      const aiRel = Number(match.ai_security_relevance ?? 3);
+      const pracV = Number(match.practitioner_value ?? 3);
+      const techR = Number(match.technical_rigor ?? 3);
+
+      // Always compute finalScore strictly from the 4 weighted criteria for deterministic consistency
+      const finalScore = Math.round(((eSpec * 0.30) + (aiRel * 0.30) + (pracV * 0.20) + (techR * 0.20)) * 10) / 10;
       const verdict = finalScore >= 6.0 ? 'accept' : 'reject';
 
       const result = {
         candidate, verdict, score: finalScore, final_score: finalScore,
         criteria: {
-          exploit_specificity: match.exploit_specificity ?? 0,
-          ai_security_relevance: match.ai_security_relevance ?? 0,
-          practitioner_value: match.practitioner_value ?? 0,
-          technical_rigor: match.technical_rigor ?? 0,
+          exploit_specificity: eSpec,
+          ai_security_relevance: aiRel,
+          practitioner_value: pracV,
+          technical_rigor: techR,
         },
         reason: match.reason || 'No detailed reason provided.',
         topicTags: Array.isArray(match.topicTags) ? match.topicTags : [],
         isMock: false,
       };
+
+      if (candidates.length === 1) {
+        if (judgmentCache.size >= MAX_JUDGMENT_CACHE) {
+          judgmentCache.delete(judgmentCache.keys().next().value);
+        }
+        judgmentCache.set(getCandidateCacheKey(candidate), result);
+      }
 
       if (verdict === 'reject') {
         const rejId = `rej_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`;

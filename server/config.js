@@ -25,6 +25,9 @@ if (!allowMock) {
 
 // ─── Exports ──────────────────────────────────────────────────────────────────
 
+const rawModel = (process.env.GEMINI_MODEL || '').trim();
+const safeModel = rawModel && !/^(nvapi-|sk-|AIza)/.test(rawModel) ? rawModel : 'openai/gpt-4o-mini';
+
 module.exports = {
   PORT: parseInt(process.env.PORT || '3000', 10),
 
@@ -32,7 +35,7 @@ module.exports = {
   GEMINI_API_KEY: process.env.GEMINI_API_KEY || null,
   NVIDIA_API_KEY: process.env.NVIDIA_API_KEY || null,
   OPENROUTER_API_KEY: process.env.OPENROUTER_API_KEY || null,
-  GEMINI_MODEL: process.env.GEMINI_MODEL || 'gpt-4o-mini',
+  GEMINI_MODEL: safeModel,
 
   // Mock mode — transparent only, never silent
   ALLOW_MOCK_MODE: allowMock,
