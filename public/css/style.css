@@ -165,31 +165,26 @@ body:has(.btn-magnetic:hover) #cursor { transform: translate(-50%, -50%) scale(2
   z-index: 9985;
   pointer-events: none;
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
 }
 
-.curtain-blade {
+.curtain-slice {
   position: absolute;
   left: 0;
   right: 0;
-  height: 50.5%;
+  height: 25.5%;
   background: var(--bg);
+  border-bottom: 1px solid rgba(255,255,255,0.08);
   will-change: transform;
   transform: scaleY(0);
-}
-
-.curtain-top {
-  top: 0;
   transform-origin: top center;
-  border-bottom: 1px solid rgba(255,255,255,0.14);
 }
-
-.curtain-bottom {
-  bottom: 0;
-  transform-origin: bottom center;
-  border-top: 1px solid rgba(255,255,255,0.14);
-}
+.curtain-slice:nth-child(1) { top: 0%; }
+.curtain-slice:nth-child(2) { top: 25%; }
+.curtain-slice:nth-child(3) { top: 50%; }
+.curtain-slice:nth-child(4) { top: 75%; border-bottom: none; }
 
 .curtain-center {
   position: relative;
@@ -203,19 +198,156 @@ body:has(.btn-magnetic:hover) #cursor { transform: translate(-50%, -50%) scale(2
 
 .curtain-badge {
   font-family: var(--mono);
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
-  letter-spacing: 0.24em;
+  letter-spacing: 0.28em;
   text-transform: uppercase;
-  color: var(--text);
+  color: var(--white);
 }
 
 .curtain-rule {
-  width: 120px;
+  width: 140px;
   height: 1px;
-  background: rgba(255,255,255,0.45);
+  background: rgba(255,255,255,0.5);
   transform: scaleX(0);
   transform-origin: center;
+}
+
+/* ── Section Chapter Rail (Right Edge) ───────────────────────── */
+.section-rail {
+  position: fixed;
+  right: 20px;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 450;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  align-items: flex-end;
+  mix-blend-mode: difference;
+}
+
+.rail-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  text-decoration: none;
+  padding: 2px 0;
+  cursor: pointer;
+}
+
+.rail-num {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: rgba(255,255,255,0.35);
+  transition: color 220ms, transform 220ms;
+}
+
+.rail-bar {
+  width: 14px;
+  height: 1.5px;
+  background: rgba(255,255,255,0.28);
+  transition: width 320ms var(--ease-out-expo), background 220ms;
+}
+
+.rail-item:hover .rail-num,
+.rail-item.active .rail-num {
+  color: #ffffff;
+}
+
+.rail-item.active .rail-bar {
+  width: 30px;
+  background: #ffffff;
+}
+
+.rail-item:hover .rail-bar {
+  width: 24px;
+  background: rgba(255,255,255,0.75);
+}
+
+@media (max-width: 900px) {
+  .section-rail { display: none; }
+}
+
+/* ── Telemetry Marquee Ribbon ────────────────────────────────── */
+.telemetry-marquee {
+  position: relative;
+  overflow: hidden;
+  background: var(--bg);
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  padding: 15px 0;
+  z-index: 2;
+}
+
+.marquee-track {
+  display: flex;
+  width: max-content;
+  will-change: transform;
+}
+
+.marquee-group {
+  display: flex;
+  align-items: center;
+  gap: 28px;
+  padding-right: 28px;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.16em;
+  color: var(--text3);
+  white-space: nowrap;
+}
+
+.marquee-sep {
+  font-size: 8px;
+  color: rgba(255,255,255,0.18);
+}
+
+/* ── Interactive Monochrome Spotlight & Scan Beam ────────────── */
+.live-stat-card,
+.criteria-card,
+.post-card,
+.intel-card,
+.console-form-card {
+  --mx: 50%;
+  --my: 50%;
+}
+
+.live-stat-card::after,
+.criteria-card::after,
+.post-card::after,
+.intel-card::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: radial-gradient(360px circle at var(--mx) var(--my), rgba(255,255,255,0.085), transparent 65%);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 280ms ease;
+}
+
+.live-stat-card:hover::after,
+.criteria-card:hover::after,
+.post-card:hover::after,
+.intel-card:hover::after {
+  opacity: 1;
+}
+
+@keyframes eval-scan-sweep {
+  0%   { transform: translateX(-100%); }
+  100% { transform: translateX(200%); }
+}
+
+.console-form-card.is-evaluating::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  width: 50%;
+  background: linear-gradient(90deg, transparent, rgba(255,255,255,0.07), transparent);
+  pointer-events: none;
+  animation: eval-scan-sweep 1.4s ease-in-out infinite;
 }
 
 @keyframes sweep-up-fallback {
