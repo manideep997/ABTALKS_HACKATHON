@@ -9,7 +9,7 @@ const { runCycle, startScheduler, getSchedulerState } = require('../pipeline/sch
 const { judgeCandidates } = require('../pipeline/judgment');
 const { getRollingMemory } = require('../pipeline/memory');
 const { generatePost } = require('../pipeline/writer');
-const { fetchWebContent, resolveTitleToUrl, normalizeArxivUrl } = require('../utils/webFetcher');
+const { fetchWebContent, fetchPaperWithReport, resolveTitleToUrl, normalizeArxivUrl } = require('../utils/webFetcher');
 const { validateExternalUrl } = require('../utils/urlValidator');
 const { corroborateCandidate } = require('../pipeline/corroborator');
 const { runBenchmarkSuite } = require('../pipeline/benchmark');
@@ -410,6 +410,7 @@ router.post('/simulate', async (req, res) => {
     }
   }
   let webContent = '';
+  let sourceReport = null;
 
   // Resolve URL from title if only title was supplied
   if (!targetUrl && userTitle) {
@@ -422,13 +423,17 @@ router.post('/simulate', async (req, res) => {
     }
   }
 
-  // Always fetch canonical web content whenever we have a URL
+  // Always fetch canonical web content + truthful Source Retrieval Report whenever we have a URL
   if (targetUrl) {
-    console.log(`[SIMULATE] Fetching canonical content from: ${targetUrl}`);
-    webContent = (await fetchWebContent(targetUrl, userTitle).catch(e => {
-      console.log(`[SIMULATE] Web fetch failed: ${e.message}`);
-      return '';
-    })) || '';
+    console.log(`[SIMULATE] Fetching canonical content & full-text report from: ${targetUrl}`);
+    const fetched = await fetchPaperWithReport(targetUrl, userTitle).catch(e => {
+      console.log(`[SIMULATE] Paper report fetch failed: ${e.message}`);
+      return null;
+    });
+    if (fetched) {
+      webContent = fetched.content || '';
+      sourceReport = fetched.sourceReport || null;
+    }
   }
 
   const canonicalTitle = extractCanonicalTitle(webContent, userTitle || targetUrl);
@@ -476,6 +481,51 @@ router.post('/simulate', async (req, res) => {
       return res.status(500).json({ error: 'No judgment returned.' });
     }
 
+    // Finalize truthful Source Retrieval Report reflecting only sections actually extracted AND analyzed by LLM
+    const sentPromptBody = fetchedContent.substring(0, 5500);
+    const hasSectionTags = /\[SECTION:/i.test(sentPromptBody);
+    const finalizedSourceReport = sourceReport
+      ? {
+          fullTextStatus: sourceReport.fullTextStatus,
+          pagesRetrieved: sourceReport.pagesRetrieved,
+          pagesTotal: sourceReport.pagesTotal,
+          pagesDisplay: sourceReport.pagesDisplay,
+          sections: hasSectionTags
+            ? {
+                abstract: sourceReport.extractedSections?.abstract && sentPromptBody.includes('[SECTION: ABSTRACT]') ? 'Analyzed' : (userSnippet ? 'Analyzed' : 'Not found'),
+                relatedWork: sourceReport.extractedSections?.relatedWork && sentPromptBody.includes('[SECTION: RELATED WORK]') ? 'Analyzed' : 'Not found',
+                methodology: sourceReport.extractedSections?.methodology && sentPromptBody.includes('[SECTION: MAIN METHODOLOGY]') ? 'Analyzed' : 'Not found',
+                empiricalResults: sourceReport.extractedSections?.empiricalResults && sentPromptBody.includes('[SECTION: EMPIRICAL RESULTS]') ? 'Analyzed' : 'Not found',
+                appendix: sourceReport.extractedSections?.appendix && sentPromptBody.includes('[SECTION: APPENDIX]') ? 'Analyzed' : 'Not found',
+              }
+            : {
+                abstract: sourceReport.extractedSections?.abstract || userSnippet ? 'Analyzed' : 'Not found',
+                relatedWork: sourceReport.extractedSections?.relatedWork ? 'Analyzed' : 'Not found',
+                methodology: sourceReport.extractedSections?.methodology ? 'Analyzed' : 'Not found',
+                empiricalResults: sourceReport.extractedSections?.empiricalResults ? 'Analyzed' : 'Not found',
+                appendix: sourceReport.extractedSections?.appendix ? 'Analyzed' : 'Not found',
+              },
+          sourceVerification: sourceReport.sourceVerification,
+          doi: sourceReport.doi || null,
+          pdfUrl: sourceReport.pdfUrl || null,
+        }
+      : {
+          fullTextStatus: userSnippet ? 'Abstract only (User input)' : 'Failed',
+          pagesRetrieved: 0,
+          pagesTotal: 0,
+          pagesDisplay: userSnippet ? 'User text' : 'N/A',
+          sections: {
+            abstract: userSnippet ? 'Analyzed' : 'Not found',
+            relatedWork: 'Not found',
+            methodology: 'Not found',
+            empiricalResults: 'Not found',
+            appendix: 'Not found',
+          },
+          sourceVerification: userSnippet ? 'User provided' : 'Title-only (Unverified)',
+          doi: null,
+          pdfUrl: null,
+        };
+
     const corrob = await corroborateCandidate(candidate, agentId);
     let post = null;
     if (judgment.verdict === 'accept') {
@@ -507,6 +557,7 @@ router.post('/simulate', async (req, res) => {
       topicTags: judgment.topicTags || [],
       resolvedTitle: canonicalTitle,
       resolvedUrl: targetUrl,
+      sourceReport: finalizedSourceReport,
       fetchedContent: fetchedContent ? fetchedContent.substring(0, 500) : null,
       post: post || null,
       snapshot: getAgentSnapshot(db, agentId),

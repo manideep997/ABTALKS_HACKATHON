@@ -1184,6 +1184,7 @@ async function runSimulation() {
       reason:             data.reason || 'No reason returned.',
       topicTags:          data.topicTags || [],
       resolvedUrl:        data.resolvedUrl || url || '',
+      sourceReport:       data.sourceReport || null,
       post:               data.post || null,
     }, data.resolvedUrl || url || '');
 
@@ -1304,6 +1305,54 @@ function renderSimResult(data, fallbackUrl) {
   }
 
   el('sim-reason-text').textContent = reason;
+
+  // Render Source Retrieval Report (real PDF page count, parsed sections, DOI verification)
+  const retSec = el('sim-retrieval-section');
+  const retRows = el('sim-retrieval-rows');
+  const retDoi = el('sim-retrieval-doi');
+  if (retSec && retRows && data.sourceReport) {
+    const sr = data.sourceReport;
+    const sec = sr.sections || {};
+    const reportItems = [
+      ['Full-text retrieval', sr.fullTextStatus || 'Unavailable'],
+      ['Pages retrieved', sr.pagesDisplay || 'N/A'],
+      ['Abstract', sec.abstract || 'Not found'],
+      ['Related work', sec.relatedWork || 'Not found'],
+      ['Main methodology', sec.methodology || 'Not found'],
+      ['Empirical results', sec.empiricalResults || 'Not found'],
+      ['Appendix', sec.appendix || 'Not found'],
+      ['Source verification', sr.sourceVerification || 'Unverified'],
+    ];
+
+    retRows.innerHTML = reportItems.map(([label, val]) => {
+      const vLower = String(val).toLowerCase();
+      let cls = 'is-confirmed';
+      if (/not found|failed|unverified|n\/a|0\/0/.test(vLower)) cls = 'is-muted';
+      else if (/partial|only|web/.test(vLower)) cls = 'is-partial';
+      return `<div class="retrieval-row"><span class="retrieval-row-label">${esc(label)}</span><span class="retrieval-row-val ${cls}">${esc(val)}</span></div>`;
+    }).join('');
+
+    if (retDoi && sr.doi) {
+      retDoi.textContent = sr.doi;
+      retDoi.style.display = '';
+    } else if (retDoi) {
+      retDoi.style.display = 'none';
+    }
+    retSec.style.display = '';
+
+    if (window.gsap) {
+      window.gsap.from(retRows.querySelectorAll('.retrieval-row'), {
+        y: 8,
+        opacity: 0,
+        duration: 0.35,
+        stagger: 0.045,
+        ease: 'power2.out',
+        clearProps: 'transform,opacity',
+      });
+    }
+  } else if (retSec) {
+    retSec.style.display = 'none';
+  }
 
   const evSec = el('sim-evidence-section');
   const evList = el('sim-evidence-list');

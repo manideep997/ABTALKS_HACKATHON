@@ -2203,3 +2203,74 @@ body:has(.btn-magnetic:hover) #cursor { transform: translate(-50%, -50%) scale(2
   .cmp-grid { grid-template-columns: 1fr; }
   .bench-metrics-grid { grid-template-columns: repeat(2, 1fr); }
 }
+
+/* ── Source Retrieval Report Card (Monochrome Console Table) ─── */
+.retrieval-report-card {
+  background: var(--bg1, #0c0c0c);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  border-radius: var(--r);
+  padding: 18px 20px;
+}
+.retrieval-report-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 12px;
+  margin-bottom: 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+}
+.retrieval-report-title {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--white, #ffffff);
+  text-transform: uppercase;
+}
+.retrieval-doi-chip {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--text3);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  padding: 2px 8px;
+  border-radius: 3px;
+  text-decoration: none;
+}
+.retrieval-doi-chip:hover {
+  color: var(--white);
+  border-color: rgba(255, 255, 255, 0.35);
+}
+.retrieval-report-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.retrieval-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  font-size: 13.5px;
+  line-height: 1.45;
+  padding: 2px 0;
+}
+.retrieval-row-label {
+  color: var(--text2, #b8b8b8);
+}
+.retrieval-row-val {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text, #e8e8e8);
+  text-align: right;
+}
+.retrieval-row-val.is-confirmed {
+  color: var(--white, #ffffff);
+}
+.retrieval-row-val.is-muted {
+  color: var(--text3, #777777);
+}
+.retrieval-row-val.is-partial {
+  color: var(--text2, #bbbbbb);
+}

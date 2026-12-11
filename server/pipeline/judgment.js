@@ -11,7 +11,7 @@ const MAX_JUDGMENT_CACHE = 200;
 
 function getCandidateCacheKey(c) {
   const norm = s => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
-  const payload = `${norm(c.title)}||${norm(c.url)}||${norm(c.snippet)}||${norm((c.fetchedContent || '').substring(0, 1400))}`;
+  const payload = `${norm(c.title)}||${norm(c.url)}||${norm(c.snippet)}||${norm((c.fetchedContent || '').substring(0, 5700))}`;
   return crypto.createHash('sha256').update(payload).digest('hex');
 }
 
@@ -123,15 +123,18 @@ async function judgeCandidates(candidates = [], agentId = 'sable', runId = 'manu
       if (titleCheck.injectionDetected) injectionFlags++;
 
       let bodyText = '';
+      const isDeepSingle = candidates.length === 1 && /\[SECTION:/i.test(c.fetchedContent || '');
+      const rawLimit = isDeepSingle ? 5500 : 950;
+      const guardLimit = isDeepSingle ? 5700 : 1100;
       if (c.fetchedContent && c.fetchedContent.trim()) {
-        bodyText = c.fetchedContent.trim().substring(0, 950);
+        bodyText = c.fetchedContent.trim().substring(0, rawLimit);
         if (c.snippet && c.snippet.trim() && !c.fetchedContent.includes(c.snippet.trim().slice(0, 40))) {
           bodyText += `\nSnippet: ${c.snippet.trim()}`;
         }
       } else {
         bodyText = c.snippet || 'N/A';
       }
-      const bodyCheck = wrapUntrusted(c.source || 'external', bodyText, 1100);
+      const bodyCheck = wrapUntrusted(c.source || 'external', bodyText, guardLimit);
       if (bodyCheck.injectionDetected) {
         injectionFlags++;
         logTrace(agentId, runId, 'PROMPT_GUARD', 'warn', `Neutralized indirect prompt injection in "${(c.title || '').slice(0, 80)}" (${bodyCheck.matches[0] || 'directive'})`);
