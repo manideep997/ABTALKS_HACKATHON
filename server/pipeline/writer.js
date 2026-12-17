@@ -5,18 +5,12 @@ const { v4: uuidv4 } = require('uuid');
 const config = require('../config');
 const { getDb, logTrace, recordTokenUsage } = require('../db/database');
 const { wrapUntrusted } = require('../utils/promptGuard');
+const { callOpenRouterJson, extractFirstJsonObject } = require('../utils/llmClient');
 
 function getNvidiaClient() {
   return new OpenAI({
     baseURL: 'https://integrate.api.nvidia.com/v1',
     apiKey: config.NVIDIA_API_KEY,
-  });
-}
-
-function getAgentRouterClient() {
-  return new OpenAI({
-    baseURL: 'https://openrouter.ai/api/v1',
-    apiKey: config.OPENROUTER_API_KEY,
   });
 }
 
@@ -142,45 +136,24 @@ async function callWriterModel(systemPrompt, userPrompt, agentId, operation = 'w
       }
 
       if (!responseText && config.OPENROUTER_API_KEY) {
-        const primaryModel = config.GEMINI_MODEL || 'openai/gpt-4o-mini';
-        const modelsToTry = primaryModel === 'openai/gpt-4o-mini'
-          ? ['openai/gpt-4o-mini']
-          : [primaryModel, 'openai/gpt-4o-mini'];
-
-        const arClient = getAgentRouterClient();
-        let lastModelErr = null;
-
-        for (const modelName of modelsToTry) {
-          try {
-            console.log(`[WRITER] Generating via OpenRouter (${modelName})... (Attempt ${attempt}/2)`);
-            const completion = await arClient.chat.completions.create({
-              model: modelName,
-              messages: [
-                { role: 'system', content: systemPrompt },
-                { role: 'user', content: userPrompt },
-              ],
-              temperature: 0.4,
-              max_tokens: 650,
-            });
-            if (!completion?.choices?.length) {
-              throw new Error(`OpenRouter returned no choices for ${modelName}`);
-            }
-            responseText = completion.choices[0]?.message?.content?.trim() || '';
-            usedModel = modelName;
-            tokenStats = recordTokenUsage(agentId, modelName, operation, completion.usage);
-            if (responseText) break;
-          } catch (mErr) {
-            lastModelErr = mErr;
-            console.warn(`[WRITER WARN] Model ${modelName} failed (${mErr.message}) — falling back if available.`);
-          }
-        }
-
-        if (!responseText && lastModelErr) throw lastModelErr;
+        const out = await callOpenRouterJson({
+          apiKey: config.OPENROUTER_API_KEY,
+          systemPrompt,
+          userPrompt,
+          primaryModel: config.GEMINI_MODEL || 'openai/gpt-4o-mini',
+          temperature: 0.4,
+          paidMaxTokens: 700,
+          freeMaxTokens: 3200,
+          logTag: 'WRITER',
+        });
+        usedModel = out.usedModel;
+        tokenStats = recordTokenUsage(agentId, usedModel, operation, out.usage);
+        return { parsed: out.parsed, usedModel, tokenStats };
       }
 
       if (responseText) break;
     } catch (err) {
-      const isRetryable = err.status === 429 || (err.message && (err.message.includes('429') || err.message.includes('rate limit')));
+      const isRetryable = err.status === 429 || (err.message && (err.message.includes('429') || err.message.includes('rate limit') || err.message.includes('in-flight requests')));
       if (isRetryable && attempt < 2) {
         await sleep(2500);
       } else {
@@ -190,8 +163,7 @@ async function callWriterModel(systemPrompt, userPrompt, agentId, operation = 'w
   }
 
   if (!responseText) throw new Error('All inference paths failed — no response received.');
-  const m = responseText.match(/\{[\s\S]*\}/);
-  const parsed = JSON.parse(m ? m[0] : responseText);
+  const parsed = JSON.parse(extractFirstJsonObject(responseText));
   return { parsed, usedModel, tokenStats };
 }
 
@@ -213,7 +185,8 @@ async function generatePost(candidate, rollingMemory = [], agentId = 'sable', me
       : 'No recent posts yet.';
 
     const rawSource = `${candidate.title || ''}\n${candidate.snippet || ''}\n${candidate.fetchedContent || ''}`;
-    const wrappedSource = wrapUntrusted(candidate.source || 'Research', rawSource, 1400);
+    const maxWrap = /\[SECTION:/i.test(rawSource) ? 4500 : 1600;
+    const wrappedSource = wrapUntrusted(candidate.source || 'Research', rawSource, maxWrap);
     const corrobLine = Array.isArray(meta.corroborationNotes) && meta.corroborationNotes.length
       ? `\nCorroboration:\n${meta.corroborationNotes.join('\n')}`
       : '';
@@ -253,6 +226,17 @@ ${memoryText}
     ])).filter(u => u && String(u).startsWith('http'));
 
     const judgment = meta.judgment || {};
+    const rawQuotes = Array.isArray(parsed.evidenceQuotes) && parsed.evidenceQuotes.length ? parsed.evidenceQuotes : (judgment.evidenceQuotes || []);
+    // Enforce Citation Verification: drop quotes not anchored in retrieved source material
+    const fullLower = fullEvidence.toLowerCase().replace(/\s+/g, ' ');
+    const verifiedQuotes = rawQuotes.filter(q => {
+      const cq = String(q || '').toLowerCase().replace(/\s+/g, ' ').trim();
+      if (cq.length < 10) return false;
+      if (fullLower.includes(cq.slice(0, 32))) return true;
+      const ws = cq.replace(/[^a-z0-9\s]/g, ' ').split(/\s+/).filter(w => w.length > 3);
+      return ws.length >= 2 && (ws.filter(w => fullLower.includes(w)).length / ws.length) >= 0.65;
+    });
+
     const post = {
       id: uuidv4(),
       agentId,
@@ -267,7 +251,7 @@ ${memoryText}
       severity: judgment.severity || 'high',
       owaspTags: judgment.owaspTags || [],
       atlasTags: judgment.atlasTags || [],
-      evidenceQuotes: Array.isArray(parsed.evidenceQuotes) && parsed.evidenceQuotes.length ? parsed.evidenceQuotes : (judgment.evidenceQuotes || []),
+      evidenceQuotes: verifiedQuotes.length ? verifiedQuotes : (judgment.evidenceQuotes || []),
       stackMatches: judgment.affectedStack || [],
       defenses: Array.isArray(parsed.defenses) ? parsed.defenses : [],
       groundingScore: grounding.groundingScore,

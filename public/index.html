@@ -267,13 +267,13 @@
         </div>
 
         <div class="console-form-inner" id="console-mode-bench" style="display:none">
-          <p class="console-note" style="max-width:100%;margin-bottom:18px;color:rgba(240,240,240,0.6)">
-            Run Sable's 8-case gold-standard precision benchmark: 3 verified AI security attacks, 3 off-domain non-security papers, and 2 adversarial indirect prompt-injection traps.
+          <p class="console-note" style="max-width:100%;margin-bottom:18px;color:var(--text2)">
+            Run Sable's 100-case precision &amp; robustness benchmark: 20 attack, 15 defense, 10 surveys/taxonomies, 10 benchmarks, 15 unrelated, 15 adversarial injection traps, 5 duplicates, and 10 incomplete-retrieval cases.
           </p>
           <div class="console-actions">
             <button id="btn-benchmark" class="btn-magnetic btn-console-submit" data-magnetic>
-              <span id="bench-btn-text">Run Evaluation Benchmark</span>
-              <span id="bench-btn-loading" style="display:none" class="loading-pulse">Auditing 8 cases<span class="dots">...</span></span>
+              <span id="bench-btn-text">Run 100-Case Evaluation Benchmark</span>
+              <span id="bench-btn-loading" style="display:none" class="loading-pulse">Auditing 100 cases<span class="dots">...</span></span>
             </button>
           </div>
           <div id="bench-result" class="bench-result-wrap" style="display:none"></div>
@@ -323,8 +323,12 @@
               <div class="retrieval-report-rows" id="sim-retrieval-rows"></div>
             </div>
             <div class="sim-right-section" id="sim-evidence-section" style="display:none">
-              <div class="sim-right-label">Verbatim Evidence Quotes</div>
+              <div class="sim-right-label">Verified Evidence Quotes</div>
               <div class="sim-evidence-list" id="sim-evidence-list"></div>
+            </div>
+            <div class="sim-right-section" id="sim-memory-section" style="display:none">
+              <div class="sim-right-label">Persistent Memory Correlation</div>
+              <div class="sim-memory-list" id="sim-memory-list"></div>
             </div>
             <div class="sim-right-section" id="sim-post-section" style="display:none">
               <div class="sim-right-label">Generated Post</div>
@@ -418,6 +422,7 @@
           <button class="stack-chip" data-stack="Llama / vLLM / Ollama">Llama / vLLM</button>
           <button class="stack-chip" data-stack="PyTorch / HuggingFace">PyTorch / HF</button>
         </div>
+        <input type="text" id="stack-version-input" class="stack-version-input" placeholder="Versions: e.g. langchain@0.1.14, vllm@0.4.2, pytorch@2.1" aria-label="Pinned stack versions" />
       </div>
 
       <div id="feed-loading" class="feed-state-wrap">
@@ -499,8 +504,11 @@
           <div id="analytics-panel" class="analytics-panel">
             <div class="analytics-bars" id="analytics-bars"></div>
             <div class="knowledge-graph-wrap">
-              <div class="sim-right-label" style="margin-bottom:8px">Security Knowledge Connections</div>
-              <svg id="knowledge-svg" class="knowledge-svg" viewBox="0 0 600 220" preserveAspectRatio="xMidYMid meet"></svg>
+              <div class="sim-right-label" style="margin-bottom:8px">Security Knowledge Connections (Click edge or node for provenance)</div>
+              <svg id="knowledge-svg" class="knowledge-svg" viewBox="0 0 600 230" preserveAspectRatio="xMidYMid meet"></svg>
+              <div id="kg-provenance-box" class="kg-provenance-box" aria-live="polite">
+                Click any node or connection line above to inspect citation provenance and source paper evidence.
+              </div>
             </div>
           </div>
         </div>

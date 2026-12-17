@@ -424,6 +424,7 @@ router.post('/simulate', async (req, res) => {
   }
 
   // Always fetch canonical web content + truthful Source Retrieval Report whenever we have a URL
+  let retriedRetrieval = false;
   if (targetUrl) {
     console.log(`[SIMULATE] Fetching canonical content & full-text report from: ${targetUrl}`);
     const fetched = await fetchPaperWithReport(targetUrl, userTitle).catch(e => {
@@ -434,6 +435,32 @@ router.post('/simulate', async (req, res) => {
       webContent = fetched.content || '';
       sourceReport = fetched.sourceReport || null;
     }
+  }
+
+  // Low-confidence recovery: retry retrieval via title resolution/database search when URL retrieval was empty or sparse
+  if ((!webContent || webContent.trim().length < 120) && userTitle) {
+    retriedRetrieval = true;
+    logTrace(agentId, `sim_retry_${Date.now().toString(36)}`, 'RETRY_RETRIEVAL', 'warn', `Sparse initial retrieval for "${userTitle.slice(0, 60)}" — retrying academic metadata search.`);
+    try {
+      const altUrl = await resolveTitleToUrl(userTitle);
+      if (altUrl && normalizeArxivUrl(altUrl) !== targetUrl) {
+        const cleanAlt = normalizeArxivUrl(altUrl);
+        const checkAlt = await validateExternalUrl(cleanAlt);
+        if (checkAlt.valid) {
+          const retryRes = await fetchPaperWithReport(cleanAlt, userTitle);
+          if (retryRes && retryRes.content && retryRes.content.length > webContent.length) {
+            targetUrl = cleanAlt;
+            webContent = retryRes.content;
+            sourceReport = retryRes.sourceReport;
+          }
+        }
+      } else if (!webContent) {
+        const fallbackMeta = await fetchWebContent('', userTitle).catch(() => '');
+        if (fallbackMeta && fallbackMeta.length > 60) {
+          webContent = fallbackMeta;
+        }
+      }
+    } catch (_e) {}
   }
 
   const canonicalTitle = extractCanonicalTitle(webContent, userTitle || targetUrl);
@@ -543,21 +570,28 @@ router.post('/simulate', async (req, res) => {
     const db = getDb();
     return res.json({
       verdict: judgment.verdict,
+      needsReview: Boolean(judgment.needsReview),
+      researchType: judgment.researchType || 'attack',
+      adaptiveWeights: judgment.adaptiveWeights || null,
       score: typeof judgment.final_score === 'number' ? judgment.final_score : judgment.score,
       severity: judgment.severity || 'medium',
       confidence: judgment.confidence ?? 0.85,
+      citationAccuracy: judgment.citationAccuracy ?? 100,
       owaspTags: judgment.owaspTags || [],
       atlasTags: judgment.atlasTags || [],
       affectedStack: judgment.affectedStack || [],
       evidenceQuotes: judgment.evidenceQuotes || [],
       noveltyScore: corrob.noveltyScore,
+      isDuplicate: Boolean(corrob.isDuplicate),
+      duplicateOf: corrob.duplicateOf || null,
+      relatedDiscoveries: corrob.relatedDiscoveries || [],
       corroborationNotes: corrob.corroborationNotes,
       criteria: judgment.criteria || null,
       reason: judgment.reason || 'No reason returned.',
       topicTags: judgment.topicTags || [],
       resolvedTitle: canonicalTitle,
       resolvedUrl: targetUrl,
-      sourceReport: finalizedSourceReport,
+      sourceReport: { ...finalizedSourceReport, retriedRetrieval },
       fetchedContent: fetchedContent ? fetchedContent.substring(0, 500) : null,
       post: post || null,
       snapshot: getAgentSnapshot(db, agentId),
@@ -671,6 +705,78 @@ router.get('/analytics', (req, res) => {
   try {
     const snap = getAgentSnapshot(db, agentId);
     return res.json({ analytics: snap.analytics, traces: snap.traces });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+/**
+ * GET /api/agent/graph?agentId=<id>
+ * Returns security knowledge graph nodes + provenance-backed edges (every edge cites evidence & source URL).
+ */
+router.get('/graph', (req, res) => {
+  const db = getDb();
+  const agentId = req.query.agentId || config.PERSONA.id;
+  try {
+    const snap = getAgentSnapshot(db, agentId);
+    const posts = (snap.posts || []).slice(0, 6);
+    const nodes = [];
+    const edges = [];
+
+    const briefNodes = posts.map((p, i) => ({
+      id: `p_${i}`,
+      type: 'brief',
+      label: (p.title || p.text || 'Brief').slice(0, 26),
+      fullTitle: p.title || p.text || 'Security Brief',
+      url: (p.sources || [])[0] || '',
+      evidence: (p.evidenceQuotes || [])[0] || p.rationale || p.text.slice(0, 140),
+    }));
+    nodes.push(...briefNodes);
+
+    const threatSet = Array.from(new Set(posts.flatMap(p => (p.owaspTags && p.owaspTags.length) ? p.owaspTags : ['AI Security']))).slice(0, 5);
+    const stackSet = Array.from(new Set(posts.flatMap(p => (p.stackMatches && p.stackMatches.length) ? p.stackMatches : ['LLM Systems']))).slice(0, 5);
+
+    const threatNodes = threatSet.map((t, i) => ({ id: `t_${i}`, type: 'threat', label: t, query: t.split(':')[0] }));
+    const stackNodes = stackSet.map((s, i) => ({ id: `s_${i}`, type: 'stack', label: s, query: s.split(' ')[0] }));
+    nodes.push(...threatNodes, ...stackNodes);
+
+    posts.forEach((p, idx) => {
+      const bId = `p_${idx}`;
+      const srcUrl = (p.sources || [])[0] || '';
+      const srcTitle = p.title || p.text.slice(0, 65);
+      const quote = (p.evidenceQuotes || [])[0] || p.rationale || p.text.slice(0, 140);
+      const pThreats = (p.owaspTags && p.owaspTags.length) ? p.owaspTags : ['AI Security'];
+      const pStacks = (p.stackMatches && p.stackMatches.length) ? p.stackMatches : ['LLM Systems'];
+
+      for (const t of pThreats) {
+        const tNode = threatNodes.find(x => x.label === t);
+        if (!tNode) continue;
+        edges.push({
+          id: `e_${bId}_${tNode.id}`,
+          from: bId,
+          to: tNode.id,
+          relation: 'CLASSIFIED_UNDER',
+          evidence: quote,
+          sourceTitle: srcTitle,
+          sourceUrl: srcUrl,
+        });
+        for (const s of pStacks) {
+          const sNode = stackNodes.find(x => x.label === s);
+          if (!sNode) continue;
+          edges.push({
+            id: `e_${tNode.id}_${sNode.id}_${idx}`,
+            from: tNode.id,
+            to: sNode.id,
+            relation: 'AFFECTS_STACK',
+            evidence: `${s} referenced in "${srcTitle.slice(0, 48)}": "${quote.slice(0, 100)}"`,
+            sourceTitle: srcTitle,
+            sourceUrl: srcUrl,
+          });
+        }
+      }
+    });
+
+    return res.json({ nodes, edges });
   } catch (err) {
     return res.status(500).json({ error: err.message });
   }

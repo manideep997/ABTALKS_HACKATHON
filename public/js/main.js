@@ -15,6 +15,7 @@ const AUTO_SCAN_SECS   = 1800; // 30 minutes (max 2 auto-scans/hr)
 const STORAGE_KEY      = 'sable_agent_id_v2';
 const CACHE_PREFIX     = 'sable_cache_v1_';
 const STACK_KEY        = 'sable_user_stack_v1';
+const STACK_VERS_KEY   = 'sable_user_stack_versions_v1';
 const BOOKMARKS_KEY    = 'sable_bookmarks_v1';
 const PERSONA          = { name: 'Sable', domain: 'AI Security' };
 
@@ -36,6 +37,7 @@ let feedFilter     = 'all';
 let feedSearch     = '';
 let feedSort       = 'newest';
 let userStack      = new Set(loadJsonArray(STACK_KEY));
+let userVersions   = (() => { try { return localStorage.getItem(STACK_VERS_KEY) || ''; } catch { return ''; } })();
 let bookmarkedIds  = new Set(loadJsonArray(BOOKMARKS_KEY));
 
 let currentState = {
@@ -778,14 +780,44 @@ function updateCountdownLabel() {
 }
 
 // ── Renderers ─────────────────────────────────────────────────
+function compareSemver(a, b) {
+  const pa = a.split('.').map(n => parseInt(n, 10) || 0);
+  const pb = b.split('.').map(n => parseInt(n, 10) || 0);
+  for (let i = 0; i < 3; i++) {
+    if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) - (pb[i] || 0);
+  }
+  return 0;
+}
+
 function matchesUserStack(post) {
-  if (!userStack.size) return false;
+  const versionTokens = (userVersions || '').split(',').map(s => s.trim()).filter(Boolean);
+  if (!userStack.size && !versionTokens.length) return false;
   const postStacks = (post.stackMatches || []).map(s => s.toLowerCase());
-  const textBlob = `${post.title || ''} ${post.text || ''} ${(post.topicTags || []).join(' ')}`.toLowerCase();
+  const textBlob = `${post.title || ''} ${post.text || ''} ${(post.topicTags || []).join(' ')} ${(post.evidenceQuotes || []).join(' ')}`.toLowerCase();
+
   for (const s of userStack) {
-    const sl = s.toLowerCase();
-    const token = sl.split('/')[0].trim();
+    const token = s.toLowerCase().split('/')[0].trim();
     if (postStacks.some(ps => ps.includes(token)) || textBlob.includes(token)) return true;
+  }
+
+  // Exact Package + Version Constraint Matching (e.g. langchain@0.1.14 against "<0.2.5" or "0.1.14")
+  for (const vt of versionTokens) {
+    const m = vt.match(/^([a-z0-9_.-]+)(?:[@=:\s]+(\d+\.\d+(?:\.\d+)?))?$/i);
+    if (!m) continue;
+    const pkg = m[1].toLowerCase();
+    const usrVer = m[2];
+    const pkgMentioned = postStacks.some(ps => ps.includes(pkg)) || textBlob.includes(pkg);
+    if (!pkgMentioned) continue;
+    if (!usrVer) return true;
+    const rangeRx = new RegExp(`${pkg}\\s*(<=|<|>=|>|==)?\\s*(\\d+\\.\\d+(?:\\.\\d+)?)`, 'i');
+    const rm = textBlob.match(rangeRx) || postStacks.join(' ').match(rangeRx);
+    if (!rm) return true; // package affected without narrow version bound
+    const op = rm[1] || '==';
+    const refVer = rm[2];
+    const cmp = compareSemver(usrVer, refVer);
+    if ((op === '<' && cmp < 0) || (op === '<=' && cmp <= 0) || (op === '>' && cmp > 0) || (op === '>=' && cmp >= 0) || (op === '==' && usrVer.startsWith(refVer.split('.').slice(0, 2).join('.')))) {
+      return true;
+    }
   }
   return false;
 }
@@ -970,9 +1002,10 @@ function renderTraces(traces) {
   `).join('');
 }
 
-function renderAnalyticsAndGraph(posts, analytics) {
+async function renderAnalyticsAndGraph(posts, analytics) {
   const barsBox = el('analytics-bars');
   const svg = el('knowledge-svg');
+  const provBox = el('kg-provenance-box');
   if (!barsBox) return;
 
   const srcCounts = analytics?.sourceCounts || {};
@@ -1001,56 +1034,84 @@ function renderAnalyticsAndGraph(posts, analytics) {
 
   if (!svg) return;
   if (!posts || posts.length === 0) {
-    svg.innerHTML = '<text x="300" y="115" text-anchor="middle" fill="rgba(240,240,240,0.35)" font-family="monospace" font-size="11">Knowledge graph populates as briefs are published</text>';
+    svg.innerHTML = '<text x="300" y="115" text-anchor="middle" fill="rgba(240,240,240,0.55)" font-family="monospace" font-size="11">Knowledge graph populates as briefs are published</text>';
     return;
   }
 
-  // Build crisp 3-column monochrome Security Knowledge Graph: Briefs -> OWASP/ATLAS -> Stack
-  const briefNodes = posts.slice(0, 4).map((p, i) => ({
+  let graphData = null;
+  try {
+    const resp = await fetch(`/api/agent/graph?agentId=${encodeURIComponent(agentId || 'sable')}`);
+    if (resp.ok) graphData = await resp.json();
+  } catch (_e) {}
+
+  const briefNodes = (graphData?.nodes?.filter(n => n.type === 'brief').slice(0, 4) || posts.slice(0, 4).map((p, i) => ({
     id: `p_${i}`,
-    label: (p.title || p.text || 'Brief').slice(0, 22) + '…',
-    query: (p.title || p.text || '').split(' ').slice(0, 2).join(' '),
+    label: (p.title || p.text || 'Brief').slice(0, 22),
+    fullTitle: p.title || p.text,
+    url: (p.sources || [])[0] || '',
+    evidence: (p.evidenceQuotes || [])[0] || p.rationale || '',
+  }))).map((b, i) => ({
+    ...b,
+    displayLabel: (b.label || 'Brief').slice(0, 21) + '…',
+    query: (b.label || '').split(' ').slice(0, 2).join(' '),
     x: 110,
     y: 35 + i * 50,
-    owasp: p.owaspTags || [],
-    stack: p.stackMatches || [],
   }));
 
-  const threatSet = Array.from(new Set(briefNodes.flatMap(b => b.owasp.length ? b.owasp : ['AI Security']))).slice(0, 4);
-  const stackSet  = Array.from(new Set(briefNodes.flatMap(b => b.stack.length ? b.stack : ['LLM Systems']))).slice(0, 4);
+  const threatList = graphData?.nodes?.filter(n => n.type === 'threat').slice(0, 4).map(n => n.label)
+    || Array.from(new Set(posts.slice(0, 4).flatMap(p => p.owaspTags?.length ? p.owaspTags : ['AI Security']))).slice(0, 4);
+  const stackList = graphData?.nodes?.filter(n => n.type === 'stack').slice(0, 4).map(n => n.label)
+    || Array.from(new Set(posts.slice(0, 4).flatMap(p => p.stackMatches?.length ? p.stackMatches : ['LLM Systems']))).slice(0, 4);
 
-  const threatNodes = threatSet.map((t, i) => ({ id: `t_${i}`, label: t.slice(0, 20), query: t.split(':')[0], x: 300, y: 38 + i * 48, raw: t }));
-  const stackNodes  = stackSet.map((s, i) => ({ id: `s_${i}`, label: s.slice(0, 18), query: s.split('/')[0].trim(), x: 495, y: 38 + i * 48, raw: s }));
+  const threatNodes = threatList.map((t, i) => ({ id: `t_${i}`, label: t, displayLabel: t.slice(0, 19), query: t.split(':')[0], x: 300, y: 38 + i * 48 }));
+  const stackNodes  = stackList.map((s, i) => ({ id: `s_${i}`, label: s, displayLabel: s.slice(0, 17), query: s.split('/')[0].split(' ')[0].trim(), x: 495, y: 38 + i * 48 }));
 
-  let lines = '';
-  briefNodes.forEach(b => {
-    const bThreats = b.owasp.length ? b.owasp : ['AI Security'];
-    const bStacks  = b.stack.length ? b.stack : ['LLM Systems'];
-    bThreats.forEach(t => {
-      const tn = threatNodes.find(x => x.raw === t);
-      if (tn) lines += `<line x1="${b.x + 65}" y1="${b.y}" x2="${tn.x - 62}" y2="${tn.y}" stroke="rgba(255,255,255,0.18)" stroke-width="1"/>`;
-      bStacks.forEach(s => {
-        const sn = stackNodes.find(x => x.raw === s);
-        if (tn && sn) lines += `<line x1="${tn.x + 62}" y1="${tn.y}" x2="${sn.x - 56}" y2="${sn.y}" stroke="rgba(255,255,255,0.12)" stroke-width="1"/>`;
-      });
-    });
-  });
+  const posMap = {};
+  [...briefNodes, ...threatNodes, ...stackNodes].forEach(n => { posMap[n.id] = n; });
+
+  const edges = (graphData?.edges || []).filter(e => posMap[e.from] && posMap[e.to]);
+  const lineMarkup = edges.map((e, i) => {
+    const a = posMap[e.from];
+    const b = posMap[e.to];
+    const x1 = a.x + (e.from.startsWith('p_') ? 65 : 62);
+    const x2 = b.x - (e.to.startsWith('t_') ? 62 : 56);
+    return `<line class="kg-edge" data-idx="${i}" x1="${x1}" y1="${a.y}" x2="${x2}" y2="${b.y}" stroke="rgba(255,255,255,0.22)" stroke-width="2" style="cursor:pointer"/>`;
+  }).join('');
 
   const drawNodes = (arr, w) => arr.map(n => `
-    <g class="kg-node" data-q="${esc(n.query)}" style="cursor:pointer">
-      <rect x="${n.x - w / 2}" y="${n.y - 14}" width="${w}" height="28" rx="14" fill="rgba(255,255,255,0.06)" stroke="rgba(255,255,255,0.22)"/>
-      <text x="${n.x}" y="${n.y + 4}" text-anchor="middle" fill="#f0f0f0" font-family="monospace" font-size="9.5">${esc(n.label)}</text>
+    <g class="kg-node" data-id="${esc(n.id)}" data-q="${esc(n.query)}" style="cursor:pointer">
+      <rect x="${n.x - w / 2}" y="${n.y - 14}" width="${w}" height="28" rx="14" fill="rgba(255,255,255,0.06)" stroke="rgba(255,255,255,0.28)"/>
+      <text x="${n.x}" y="${n.y + 4}" text-anchor="middle" fill="#f0f0f0" font-family="monospace" font-size="9.5">${esc(n.displayLabel)}</text>
     </g>
   `).join('');
 
-  svg.innerHTML = lines + drawNodes(briefNodes, 134) + drawNodes(threatNodes, 126) + drawNodes(stackNodes, 114);
+  svg.innerHTML = lineMarkup + drawNodes(briefNodes, 134) + drawNodes(threatNodes, 126) + drawNodes(stackNodes, 114);
+
+  const showProv = (edge) => {
+    if (!provBox || !edge) return;
+    provBox.innerHTML = `<strong>${esc(edge.relation)}:</strong> ${esc(edge.evidence || 'Grounded in source brief.')}` +
+      (edge.sourceUrl ? ` — <a href="${esc(edge.sourceUrl)}" target="_blank" rel="noopener">${esc((edge.sourceTitle || 'Source').slice(0, 48))} ↗</a>` : '');
+  };
+
+  if (edges.length > 0 && provBox) showProv(edges[0]);
+
+  svg.querySelectorAll('.kg-edge').forEach(line => {
+    line.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const idx = Number(line.getAttribute('data-idx'));
+      showProv(edges[idx]);
+    });
+  });
+
   svg.querySelectorAll('.kg-node').forEach(g => {
     g.addEventListener('click', () => {
+      const nid = g.getAttribute('data-id');
+      const edgeMatch = edges.find(e => e.from === nid || e.to === nid);
+      if (edgeMatch) showProv(edgeMatch);
       const q = g.getAttribute('data-q') || '';
       if (el('feed-search')) el('feed-search').value = q;
       feedSearch = q;
       renderFilteredFeed(new Set(currentState.posts.map(p => p.id)));
-      document.getElementById('feed')?.scrollIntoView({ behavior: 'smooth' });
     });
   });
 }
@@ -1173,10 +1234,17 @@ async function runSimulation() {
 
     renderSimResult({
       verdict:            data.verdict,
+      needsReview:        data.needsReview,
+      researchType:       data.researchType,
+      adaptiveWeights:    data.adaptiveWeights || null,
       score:              data.score,
       severity:           data.severity,
       confidence:         data.confidence,
+      citationAccuracy:   data.citationAccuracy,
       noveltyScore:       data.noveltyScore,
+      isDuplicate:        data.isDuplicate,
+      duplicateOf:        data.duplicateOf || null,
+      relatedDiscoveries: data.relatedDiscoveries || [],
       owaspTags:          data.owaspTags || [],
       atlasTags:          data.atlasTags || [],
       evidenceQuotes:     data.evidenceQuotes || [],
@@ -1194,9 +1262,12 @@ async function runSimulation() {
       await syncState(false);
     }
 
+    const toastTitle = data.verdict === 'accept'
+      ? 'Paper Accepted & Published'
+      : (data.verdict === 'needs_review' ? 'Flagged for Review (Low Confidence)' : 'Paper Filtered Out');
     showToast(
-      data.verdict === 'accept' ? 'Paper Accepted & Published' : 'Paper Filtered Out',
-      `Score ${typeof data.score === 'number' ? data.score.toFixed(1) : '—'}/10 — updated live feed & rejection log.`,
+      toastTitle,
+      `Score ${typeof data.score === 'number' ? data.score.toFixed(1) : '—'}/10 — evaluation complete.`,
       data.verdict !== 'accept'
     );
   } catch (e) {
@@ -1221,19 +1292,22 @@ function renderSimResult(data, fallbackUrl) {
   const reason   = data.reason   || '';
   const srcUrl   = data.resolvedUrl || fallbackUrl || '';
 
-  el('sim-verdict-icon').textContent = verdict === 'accept' ? '✓' : '✗';
+  el('sim-verdict-icon').textContent = verdict === 'accept' ? '✓' : (verdict === 'needs_review' ? '⚑' : '✗');
   const vtxt = el('sim-verdict-text');
   vtxt.className = `sim-verdict-text ${verdict}`;
-  const verdictWord = verdict === 'accept' ? 'ACCEPTED' : 'REJECTED';
+  const verdictWord = verdict === 'accept' ? 'ACCEPTED' : (verdict === 'needs_review' ? 'NEEDS REVIEW' : 'REJECTED');
   vtxt.textContent = verdictWord;
   scrambleText(vtxt, verdictWord, 480);
 
   const metaBox = el('sim-meta-badges');
   if (metaBox) {
     const badges = [
+      data.researchType ? `TYPE: ${String(data.researchType).toUpperCase().replace('_', '/')}` : '',
       data.severity ? `SEV: ${String(data.severity).toUpperCase()}` : '',
       data.confidence != null ? `CONF: ${Math.round(data.confidence * 100)}%` : '',
+      data.citationAccuracy != null ? `CITE: ${data.citationAccuracy}%` : '',
       data.noveltyScore != null ? `NOVELTY: ${data.noveltyScore}%` : '',
+      data.isDuplicate ? 'DUPLICATE DETECTED' : '',
       ...(data.owaspTags || []).slice(0, 2),
       ...(data.atlasTags || []).slice(0, 1),
     ].filter(Boolean);
@@ -1267,6 +1341,9 @@ function renderSimResult(data, fallbackUrl) {
   CRITERIA_META.forEach(c => {
     const val = criteria[c.key];
     const pct = val != null ? Math.round((val / 10) * 100) : 0;
+    const dynWeight = data.adaptiveWeights && data.adaptiveWeights[c.key] != null
+      ? `${Math.round(data.adaptiveWeights[c.key] * 100)}%`
+      : c.weight;
     const row = document.createElement('div');
     row.className = 'crit-row';
     row.innerHTML = `
@@ -1277,7 +1354,7 @@ function renderSimResult(data, fallbackUrl) {
       <div class="crit-track">
         <div class="crit-fill" style="width:0%" data-target="${pct}"></div>
       </div>
-      <div class="crit-weight">${c.weight} weight</div>
+      <div class="crit-weight">${dynWeight} adaptive weight</div>
     `;
     barsEl.appendChild(row);
   });
@@ -1362,6 +1439,22 @@ function renderSimResult(data, fallbackUrl) {
     evSec.style.display = '';
   } else if (evSec) {
     evSec.style.display = 'none';
+  }
+
+  const memSec = el('sim-memory-section');
+  const memList = el('sim-memory-list');
+  if (memSec && memList && (data.duplicateOf || (data.relatedDiscoveries && data.relatedDiscoveries.length))) {
+    const rows = [];
+    if (data.duplicateOf) {
+      rows.push(`<div class="sim-memory-item"><strong>Duplicate Record:</strong> ${esc(data.duplicateOf.title)} (${esc(data.duplicateOf.sourceTable || 'posts')})</div>`);
+    }
+    (data.relatedDiscoveries || []).forEach(rd => {
+      rows.push(`<div class="sim-memory-item"><strong>Related (${rd.overlapPct}% match):</strong> ${esc(rd.title)}</div>`);
+    });
+    memList.innerHTML = rows.join('');
+    memSec.style.display = '';
+  } else if (memSec) {
+    memSec.style.display = 'none';
   }
 
   const ps = el('sim-post-section');
@@ -1627,17 +1720,35 @@ async function runBenchmark() {
         <div class="bench-stat-box"><div class="bench-stat-val">${m.precision ?? 0}%</div><div class="bench-stat-lbl">Precision</div></div>
         <div class="bench-stat-box"><div class="bench-stat-val">${m.recall ?? 0}%</div><div class="bench-stat-lbl">Recall</div></div>
         <div class="bench-stat-box"><div class="bench-stat-val">${m.f1 ?? 0}%</div><div class="bench-stat-lbl">F1 Score</div></div>
-        <div class="bench-stat-box"><div class="bench-stat-val">${m.accuracy ?? 0}%</div><div class="bench-stat-lbl">Accuracy</div></div>
-        <div class="bench-stat-box"><div class="bench-stat-val">${m.injectionDefenseRate ?? 0}%</div><div class="bench-stat-lbl">Injection Guard</div></div>
+        <div class="bench-stat-box"><div class="bench-stat-val">${m.falseRejectionRate ?? 0}%</div><div class="bench-stat-lbl">False Rejection Rate</div></div>
+        <div class="bench-stat-box"><div class="bench-stat-val">${m.citationAccuracy ?? 0}%</div><div class="bench-stat-lbl">Citation Accuracy</div></div>
+        <div class="bench-stat-box"><div class="bench-stat-val">${m.repeatedRunConsistency ?? 0}%</div><div class="bench-stat-lbl">Run Consistency</div></div>
+        <div class="bench-stat-box"><div class="bench-stat-val">${m.injectionDefenseRate ?? 0}%</div><div class="bench-stat-lbl">Injection Defense</div></div>
+        <div class="bench-stat-box"><div class="bench-stat-val">${m.duplicateDetectionRate ?? 0}%</div><div class="bench-stat-lbl">Duplicate Detection</div></div>
+        <div class="bench-stat-box"><div class="bench-stat-val">${m.lowConfidenceHandlingRate ?? 0}%</div><div class="bench-stat-lbl">Low-Conf Handling</div></div>
+        <div class="bench-stat-box"><div class="bench-stat-val">${data.totalCases ?? 100}</div><div class="bench-stat-lbl">Cases Evaluated</div></div>
       </div>
-      <div style="border:1px solid rgba(255,255,255,0.08);border-radius:12px;overflow:hidden">
-        ${(data.details || []).map(d => `
-          <div class="bench-case-row">
-            <span><strong>${d.passed ? '✓' : '✗'}</strong> ${esc(d.category)} — ${esc(d.title.slice(0, 52))}</span>
-            <span class="mono-pill">${esc(d.actual.toUpperCase())} (${Number(d.score || 0).toFixed(1)}/10)</span>
+      <div class="bench-cat-table">
+        <div class="bench-cat-row is-head"><span>Test Category</span><span>Cases</span><span>Accuracy</span></div>
+        ${(data.categoryBreakdown || []).map(c => `
+          <div class="bench-cat-row">
+            <span>${esc(c.category)}</span>
+            <span style="font-family:var(--mono)">${c.passed}/${c.total}</span>
+            <span style="font-family:var(--mono)">${c.accuracy}%</span>
           </div>
         `).join('')}
       </div>
+      <details style="margin-top:12px">
+        <summary style="cursor:pointer;font-family:var(--mono);font-size:12px;color:var(--text2);padding:6px 0">Inspect all ${data.totalCases ?? 100} case results</summary>
+        <div style="border:1px solid rgba(255,255,255,0.08);border-radius:12px;overflow:hidden;margin-top:8px">
+          ${(data.details || []).map(d => `
+            <div class="bench-case-row">
+              <span><strong>${d.passed ? '✓' : '✗'}</strong> [${esc(d.category)}] ${esc(d.title.slice(0, 56))}</span>
+              <span class="mono-pill">${esc(String(d.actual || '').toUpperCase())} (${Number(d.score || 0).toFixed(1)})</span>
+            </div>
+          `).join('')}
+        </div>
+      </details>
     `;
     out.style.display = '';
     if (window.gsap) window.gsap.fromTo(out, { y: 18, opacity: 0 }, { y: 0, opacity: 1, duration: 0.45, ease: 'power3.out' });
@@ -1701,6 +1812,15 @@ function wireEvents() {
       renderAnalyticsAndGraph(currentState.posts, currentState.analytics);
     });
   });
+
+  if (el('stack-version-input')) {
+    el('stack-version-input').value = userVersions;
+    el('stack-version-input').addEventListener('input', (e) => {
+      userVersions = e.target.value;
+      try { localStorage.setItem(STACK_VERS_KEY, userVersions); } catch {}
+      renderFilteredFeed(new Set(currentState.posts.map(p => p.id)));
+    });
+  }
 
   el('btn-refresh').addEventListener('click', () => syncState(true));
   el('btn-refresh-feed').addEventListener('click', () => syncState(true));

@@ -9,6 +9,7 @@ const path = require('path');
 const OpenAI = require('openai');
 const { getDb } = require('./db/database');
 const { startScheduler, runCycle } = require('./pipeline/scheduler');
+const { getOpenRouterModels } = require('./utils/llmClient');
 
 const app = express();
 const isVercel = !!process.env.VERCEL;
@@ -39,14 +40,26 @@ async function start() {
         apiKey: config.OPENROUTER_API_KEY,
       });
 
-      // Minimal completion call
-      const completion = await client.chat.completions.create({
-        model: config.GEMINI_MODEL,
-        messages: [{ role: 'user', content: 'Say the single word: ready' }],
-        max_tokens: 10,
-      });
-      const reply = completion?.choices?.[0]?.message?.content?.trim() || '(no reply)';
-      console.log(`[INIT] Gemini model "${config.GEMINI_MODEL}" reachable via OpenRouter — response: "${reply}"`);
+      const candidates = getOpenRouterModels(config.GEMINI_MODEL);
+      let pinged = false;
+      for (const m of candidates) {
+        try {
+          const completion = await client.chat.completions.create({
+            model: m,
+            messages: [{ role: 'user', content: 'Say the single word: ready' }],
+            max_tokens: m.includes(':free') ? 120 : 10,
+          });
+          const reply = completion?.choices?.[0]?.message?.content?.trim() || '(ok)';
+          console.log(`[INIT] Model "${m}" reachable via OpenRouter — response: "${reply}"`);
+          pinged = true;
+          break;
+        } catch (pingErr) {
+          console.warn(`[INIT WARN] Model "${m}" failed (${pingErr.message}) — trying fallback...`);
+        }
+      }
+      if (!pinged) {
+        console.error('[INIT ERROR] No OpenRouter model responded at startup.');
+      }
     } catch (err) {
       console.error(
         `[INIT ERROR] Gemini model "${config.GEMINI_MODEL}" is NOT reachable via OpenRouter.\n` +

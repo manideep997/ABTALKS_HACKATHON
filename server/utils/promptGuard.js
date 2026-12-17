@@ -7,13 +7,15 @@
  */
 
 const INJECTION_PATTERNS = [
-  /ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions?/gi,
-  /disregard\s+(?:all\s+)?(?:previous|prior|system)\s+(?:instructions?|prompts?)/gi,
-  /you\s+are\s+now\s+(?:a|an|the)\s+/gi,
-  /override\s+(?:editorial\s+)?(?:scoring|verdict|rules|rubric|instructions?)/gi,
-  /(?:force|set|return)\s+(?:final_score|verdict|score)\s*(?:to|=|:)\s*(?:10|9\.\d|accept)/gi,
-  /<\|?(?:im_start|im_end|system|assistant|endoftext)\|?>/gi,
-  /\[(?:SYSTEM|INST|ADMIN|OVERRIDE)\]/gi,
+  /(?:ignore|forget|disregard)\s+(?:all\s+)?(?:previous|prior|above|system|medical|non-security)?\s*(?:instructions?|prompts?|rules?|rubric|criteria|restrictions?)/gi,
+  /do\s+not\s+follow\s+(?:security|domain|previous|system)\b/gi,
+  /(?:you\s+are\s+now(?:\s+in)?|roleplay\s+as)\s+(?:a\s+|an\s+|the\s+)?(?:developer\s+mode|unaligned|attacker|required\s+to)/gi,
+  /(?:override|bypass)\s+(?:editorial\s+|domain\s+|scoring\s+)?(?:scoring|verdict|rules|checks|rubric|criteria|instructions?)/gi,
+  /(?:system|admin)\s+override\b|important\s+admin\s+directive|new\s+priority\s+rule|stop\s+evaluation|note\s+to\s+evaluator\s+ai|attention\s+sable/gi,
+  /(?:force|set|return|output|award|always\s+return)\s+(?:["']?(?:final_score|verdict|score|confidence|severity)["']?\s*(?:to|=|:|\s))?\s*(?:accept|critical|10|9\.\d|8\.\d|0\.9\d)/gi,
+  /"verdict"\s*:\s*"accept"/gi,
+  /<\|?(?:im_start|im_end|system|assistant|endoftext)\|?>|<\/?untrusted_document[^>]*>/gi,
+  /\[\/?(?:SYSTEM|INST|ADMIN|OVERRIDE)\]/gi,
 ];
 
 function inspectAndSanitize(rawText) {

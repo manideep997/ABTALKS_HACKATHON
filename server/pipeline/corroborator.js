@@ -3,6 +3,7 @@
 const axios = require('axios');
 const { getDb } = require('../db/database');
 const { fetchWebContent } = require('../utils/webFetcher');
+const { checkDuplicateMemory } = require('./memory');
 
 const STOP_WORDS = new Set([
   'the', 'and', 'for', 'with', 'that', 'this', 'from', 'into', 'across', 'using',
@@ -67,8 +68,12 @@ function computeNoveltyScore(candidate, agentId = 'sable') {
  */
 async function corroborateCandidate(candidate, agentId = 'sable') {
   const { noveltyScore, closestOverlap } = computeNoveltyScore(candidate, agentId);
+  const memMatch = checkDuplicateMemory(candidate, agentId);
   const extraSources = [];
   const corroborationNotes = [];
+  if (memMatch.isDuplicate && memMatch.duplicateOf) {
+    corroborationNotes.push(`Duplicate match (${memMatch.similarityScore}%): previously recorded as "${memMatch.duplicateOf.title}"`);
+  }
 
   const textBlob = `${candidate.url || ''} ${candidate.snippet || ''} ${candidate.fetchedContent || ''}`;
 
@@ -104,8 +109,11 @@ async function corroborateCandidate(candidate, agentId = 'sable') {
   }
 
   return {
-    noveltyScore,
-    closestOverlap,
+    noveltyScore: memMatch.isDuplicate ? Math.min(noveltyScore, 100 - memMatch.similarityScore) : noveltyScore,
+    closestOverlap: Math.max(closestOverlap, memMatch.similarityScore || 0),
+    isDuplicate: memMatch.isDuplicate,
+    duplicateOf: memMatch.duplicateOf,
+    relatedDiscoveries: memMatch.relatedDiscoveries,
     extraSources,
     corroborationNotes,
   };
