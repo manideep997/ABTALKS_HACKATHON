@@ -1044,12 +1044,19 @@ async function renderAnalyticsAndGraph(posts, analytics) {
     if (resp.ok) graphData = await resp.json();
   } catch (_e) {}
 
-  const briefNodes = (graphData?.nodes?.filter(n => n.type === 'brief').slice(0, 4) || posts.slice(0, 4).map((p, i) => ({
+  const hasServerGraph = Array.isArray(graphData?.edges) && graphData.edges.length > 0 && Array.isArray(graphData?.nodes) && graphData.nodes.length > 0;
+  const serverBriefs = hasServerGraph ? graphData.nodes.filter(n => n.type === 'brief').slice(0, 4) : [];
+  const serverThreats = hasServerGraph ? graphData.nodes.filter(n => n.type === 'threat').slice(0, 4).map(n => n.label) : [];
+  const serverStacks = hasServerGraph ? graphData.nodes.filter(n => n.type === 'stack').slice(0, 4).map(n => n.label) : [];
+
+  const briefNodes = (serverBriefs.length ? serverBriefs : posts.slice(0, 4).map((p, i) => ({
     id: `p_${i}`,
     label: (p.title || p.text || 'Brief').slice(0, 22),
     fullTitle: p.title || p.text,
     url: (p.sources || [])[0] || '',
-    evidence: (p.evidenceQuotes || [])[0] || p.rationale || '',
+    evidence: (p.evidenceQuotes || [])[0] || p.rationale || p.text?.slice(0, 120) || '',
+    owaspTags: p.owaspTags || [],
+    stackMatches: p.stackMatches || [],
   }))).map((b, i) => ({
     ...b,
     displayLabel: (b.label || 'Brief').slice(0, 21) + '…',
@@ -1058,10 +1065,10 @@ async function renderAnalyticsAndGraph(posts, analytics) {
     y: 35 + i * 50,
   }));
 
-  const threatList = graphData?.nodes?.filter(n => n.type === 'threat').slice(0, 4).map(n => n.label)
-    || Array.from(new Set(posts.slice(0, 4).flatMap(p => p.owaspTags?.length ? p.owaspTags : ['AI Security']))).slice(0, 4);
-  const stackList = graphData?.nodes?.filter(n => n.type === 'stack').slice(0, 4).map(n => n.label)
-    || Array.from(new Set(posts.slice(0, 4).flatMap(p => p.stackMatches?.length ? p.stackMatches : ['LLM Systems']))).slice(0, 4);
+  const threatList = serverThreats.length ? serverThreats
+    : Array.from(new Set(posts.slice(0, 4).flatMap(p => p.owaspTags?.length ? p.owaspTags : ['AI Security']))).slice(0, 4);
+  const stackList = serverStacks.length ? serverStacks
+    : Array.from(new Set(posts.slice(0, 4).flatMap(p => p.stackMatches?.length ? p.stackMatches : ['LLM Systems']))).slice(0, 4);
 
   const threatNodes = threatList.map((t, i) => ({ id: `t_${i}`, label: t, displayLabel: t.slice(0, 19), query: t.split(':')[0], x: 300, y: 38 + i * 48 }));
   const stackNodes  = stackList.map((s, i) => ({ id: `s_${i}`, label: s, displayLabel: s.slice(0, 17), query: s.split('/')[0].split(' ')[0].trim(), x: 495, y: 38 + i * 48 }));
@@ -1069,7 +1076,24 @@ async function renderAnalyticsAndGraph(posts, analytics) {
   const posMap = {};
   [...briefNodes, ...threatNodes, ...stackNodes].forEach(n => { posMap[n.id] = n; });
 
-  const edges = (graphData?.edges || []).filter(e => posMap[e.from] && posMap[e.to]);
+  let edges = hasServerGraph ? graphData.edges.filter(e => posMap[e.from] && posMap[e.to]) : [];
+  if (!edges.length) {
+    briefNodes.forEach((b, idx) => {
+      const p = posts[idx] || {};
+      const quote = b.evidence || (p.evidenceQuotes || [])[0] || p.rationale || 'Grounded in brief text.';
+      const pThreats = (p.owaspTags && p.owaspTags.length) ? p.owaspTags : ['AI Security'];
+      const pStacks = (p.stackMatches && p.stackMatches.length) ? p.stackMatches : ['LLM Systems'];
+      pThreats.forEach(t => {
+        const tn = threatNodes.find(x => x.label === t);
+        if (!tn) return;
+        edges.push({ from: b.id, to: tn.id, relation: 'CLASSIFIED_UNDER', evidence: quote, sourceTitle: b.fullTitle, sourceUrl: b.url });
+        pStacks.forEach(s => {
+          const sn = stackNodes.find(x => x.label === s);
+          if (sn) edges.push({ from: tn.id, to: sn.id, relation: 'AFFECTS_STACK', evidence: `${s}: "${quote.slice(0, 100)}"`, sourceTitle: b.fullTitle, sourceUrl: b.url });
+        });
+      });
+    });
+  }
   const lineMarkup = edges.map((e, i) => {
     const a = posMap[e.from];
     const b = posMap[e.to];
