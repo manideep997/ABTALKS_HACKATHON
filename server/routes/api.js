@@ -13,6 +13,7 @@ const { fetchWebContent, fetchPaperWithReport, resolveTitleToUrl, normalizeArxiv
 const { validateExternalUrl } = require('../utils/urlValidator');
 const { corroborateCandidate } = require('../pipeline/corroborator');
 const { runBenchmarkSuite } = require('../pipeline/benchmark');
+const { getKeyPoolStatus } = require('../utils/llmClient');
 
 /**
  * POST /api/agent/init
@@ -786,6 +787,10 @@ router.get('/graph', (req, res) => {
 /**
  * GET /api/agent/list
  */
+router.get('/keys-status', (_req, res) => {
+  return res.json(getKeyPoolStatus());
+});
+
 router.get('/list', (req, res) => {
   const db = getDb();
   try {

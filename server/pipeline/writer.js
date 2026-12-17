@@ -1,18 +1,10 @@
 'use strict';
 
-const OpenAI = require('openai');
 const { v4: uuidv4 } = require('uuid');
 const config = require('../config');
 const { getDb, logTrace, recordTokenUsage } = require('../db/database');
 const { wrapUntrusted } = require('../utils/promptGuard');
-const { callOpenRouterJson, extractFirstJsonObject } = require('../utils/llmClient');
-
-function getNvidiaClient() {
-  return new OpenAI({
-    baseURL: 'https://integrate.api.nvidia.com/v1',
-    apiKey: config.NVIDIA_API_KEY,
-  });
-}
+const { callLlmWithAutoFailover } = require('../utils/llmClient');
 
 const SYSTEM_PROMPT = `
 You are Sable, an elite AI Security Researcher writing for your technical publication feed.
@@ -92,84 +84,26 @@ function verifyPostGrounding(post, sourceBlob) {
   return { groundingScore: Math.max(40, Math.min(99, score)), ungroundedClaims: ungrounded };
 }
 
-async function callWriterModel(systemPrompt, userPrompt, agentId, operation = 'writer') {
-  const sleep = (ms) => new Promise(r => setTimeout(r, ms));
-  let responseText = '';
-  let usedModel = config.GEMINI_MODEL || 'openai/gpt-4o-mini';
-  let tokenStats = { totalTokens: 0, costUsd: 0 };
-
-  for (let attempt = 1; attempt <= 2; attempt++) {
-    try {
-      if (!responseText && config.NVIDIA_API_KEY) {
-        try {
-          const nvidiaClient = getNvidiaClient();
-          const completion = await nvidiaClient.chat.completions.create({
-            model: 'meta/llama-3.3-70b-instruct',
-            messages: [
-              { role: 'system', content: systemPrompt },
-              { role: 'user', content: userPrompt },
-            ],
-            temperature: 0.4,
-            max_tokens: 600,
-          });
-          responseText = completion.choices[0]?.message?.content?.trim() || '';
-          usedModel = 'meta/llama-3.3-70b-instruct';
-        } catch (nvidiaErr) {
-          console.warn(`[WRITER WARN] NVIDIA NIM failed (${nvidiaErr.message}) — trying next path.`);
-        }
-      }
-
-      if (!responseText && config.GEMINI_API_KEY) {
-        try {
-          const { GoogleGenAI } = await import('@google/genai');
-          const ai = new GoogleGenAI({ apiKey: config.GEMINI_API_KEY });
-          const res = await ai.models.generateContent({
-            model: 'gemini-2.0-flash',
-            contents: `${systemPrompt}\n\n${userPrompt}`,
-            generationConfig: { responseMimeType: 'application/json' },
-          });
-          responseText = (res.text || res.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
-          usedModel = 'gemini-2.0-flash';
-        } catch (genAiErr) {
-          console.warn(`[WRITER WARN] Google AI Studio failed (${genAiErr.message}) — trying OpenRouter.`);
-        }
-      }
-
-      if (!responseText && config.OPENROUTER_API_KEY) {
-        const out = await callOpenRouterJson({
-          apiKey: config.OPENROUTER_API_KEY,
-          systemPrompt,
-          userPrompt,
-          primaryModel: config.GEMINI_MODEL || 'openai/gpt-4o-mini',
-          temperature: 0.4,
-          paidMaxTokens: 700,
-          freeMaxTokens: 3200,
-          logTag: 'WRITER',
-        });
-        usedModel = out.usedModel;
-        tokenStats = recordTokenUsage(agentId, usedModel, operation, out.usage);
-        return { parsed: out.parsed, usedModel, tokenStats };
-      }
-
-      if (responseText) break;
-    } catch (err) {
-      const isRetryable = err.status === 429 || (err.message && (err.message.includes('429') || err.message.includes('rate limit') || err.message.includes('in-flight requests')));
-      if (isRetryable && attempt < 2) {
-        await sleep(2500);
-      } else {
-        throw err;
-      }
-    }
+async function callWriterModel(systemPrompt, userPrompt, agentId, operation = 'writer', runId = 'manual') {
+  const out = await callLlmWithAutoFailover({
+    systemPrompt,
+    userPrompt,
+    primaryModel: config.GEMINI_MODEL || 'openai/gpt-4o-mini',
+    temperature: 0.4,
+    paidMaxTokens: 700,
+    freeMaxTokens: 3200,
+    logTag: 'WRITER',
+  });
+  const usedModel = `${out.usedKey}:${out.usedModel}`;
+  const tokenStats = recordTokenUsage(agentId, out.usedModel, operation, out.usage);
+  if (out.rotations && out.rotations.length > 0) {
+    logTrace(agentId, runId, 'KEY_ROTATE', 'warn', `Writer auto-rotated after error: ${out.rotations.join(' | ')} -> succeeded on ${usedModel}`);
   }
-
-  if (!responseText) throw new Error('All inference paths failed — no response received.');
-  const parsed = JSON.parse(extractFirstJsonObject(responseText));
-  return { parsed, usedModel, tokenStats };
+  return { parsed: out.parsed, usedModel, tokenStats };
 }
 
 async function generatePost(candidate, rollingMemory = [], agentId = 'sable', meta = {}) {
-  const hasAnyKey = config.NVIDIA_API_KEY || config.GEMINI_API_KEY || config.OPENROUTER_API_KEY;
-  const isMockExecution = config.ALLOW_MOCK_MODE || !hasAnyKey;
+  const isMockExecution = config.ALLOW_MOCK_MODE || !config.HAS_ANY_LLM_KEY;
 
   if (isMockExecution) {
     console.log('[WRITER WARN] No API keys configured — generating mock post.');

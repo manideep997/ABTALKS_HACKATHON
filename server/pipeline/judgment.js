@@ -1,11 +1,10 @@
 'use strict';
 
-const OpenAI = require('openai');
 const crypto = require('crypto');
 const config = require('../config');
 const { getDb, logTrace, recordTokenUsage } = require('../db/database');
 const { wrapUntrusted } = require('../utils/promptGuard');
-const { callOpenRouterJson, extractFirstJsonObject } = require('../utils/llmClient');
+const { callLlmWithAutoFailover } = require('../utils/llmClient');
 
 const judgmentCache = new Map();
 const MAX_JUDGMENT_CACHE = 200;
@@ -14,13 +13,6 @@ function getCandidateCacheKey(c) {
   const norm = s => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
   const payload = `${norm(c.title)}||${norm(c.url)}||${norm(c.snippet)}||${norm((c.fetchedContent || '').substring(0, 5700))}`;
   return crypto.createHash('sha256').update(payload).digest('hex');
-}
-
-function getNvidiaClient() {
-  return new OpenAI({
-    baseURL: 'https://integrate.api.nvidia.com/v1',
-    apiKey: config.NVIDIA_API_KEY,
-  });
 }
 
 const SYSTEM_PROMPT = `
@@ -142,8 +134,7 @@ async function judgeCandidates(candidates = [], agentId = 'sable', runId = 'manu
     return { success: true, judgments: [], rateLimited: false };
   }
 
-  const hasAnyKey = config.NVIDIA_API_KEY || config.GEMINI_API_KEY || config.OPENROUTER_API_KEY;
-  const isMockMode = config.ALLOW_MOCK_MODE || !hasAnyKey;
+  const isMockMode = config.ALLOW_MOCK_MODE || !config.HAS_ANY_LLM_KEY;
   if (isMockMode) {
     console.log('[JUDGMENT WARN] No API keys configured — using keyword-based mock judgment.');
     return evaluateMockJudgments(candidates, agentId);
@@ -199,91 +190,22 @@ async function judgeCandidates(candidates = [], agentId = 'sable', runId = 'manu
 
     const promptText = `Score the following ${candidates.length} candidate(s) using your 4-criteria matrix:\n\n${candidateSummaryList}`;
 
-    let responseText = '';
-    let usedModel = config.GEMINI_MODEL || 'openai/gpt-4o-mini';
-    let tokenStats = { totalTokens: 0, costUsd: 0 };
-    const sleep = (ms) => new Promise(r => setTimeout(r, ms));
-
-    for (let attempt = 1; attempt <= 3; attempt++) {
-      try {
-        if (!responseText && config.NVIDIA_API_KEY) {
-          try {
-            const nvidiaClient = getNvidiaClient();
-            const completion = await nvidiaClient.chat.completions.create({
-              model: 'meta/llama-3.3-70b-instruct',
-              messages: [
-                { role: 'system', content: SYSTEM_PROMPT },
-                { role: 'user', content: promptText },
-              ],
-              temperature: 0,
-              max_tokens: 800,
-            });
-            responseText = completion.choices[0]?.message?.content?.trim() || '';
-            const jsonMatch = responseText.match(/\{[\s\S]*\}/);
-            if (jsonMatch) responseText = jsonMatch[0];
-            usedModel = 'meta/llama-3.3-70b-instruct';
-          } catch (nvidiaErr) {
-            console.warn(`[JUDGMENT WARN] NVIDIA NIM failed (${nvidiaErr.message}) — trying next path.`);
-          }
-        }
-
-        if (!responseText && config.GEMINI_API_KEY) {
-          try {
-            const { GoogleGenAI } = await import('@google/genai');
-            const ai = new GoogleGenAI({ apiKey: config.GEMINI_API_KEY });
-            const res = await ai.models.generateContent({
-              model: 'gemini-2.0-flash',
-              contents: `${SYSTEM_PROMPT}\n\n${promptText}`,
-              generationConfig: { responseMimeType: 'application/json' },
-            });
-            responseText = (res.text || res.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
-            usedModel = 'gemini-2.0-flash';
-          } catch (genAiErr) {
-            console.warn(`[JUDGMENT WARN] Google AI Studio failed (${genAiErr.message}) — trying OpenRouter.`);
-          }
-        }
-
-        if (!responseText && config.OPENROUTER_API_KEY) {
-          const out = await callOpenRouterJson({
-            apiKey: config.OPENROUTER_API_KEY,
-            systemPrompt: SYSTEM_PROMPT,
-            userPrompt: promptText,
-            primaryModel: config.GEMINI_MODEL || 'openai/gpt-4o-mini',
-            temperature: 0,
-            seed: 42,
-            paidMaxTokens: Math.min(1800, Math.max(700, candidates.length * 145)),
-            freeMaxTokens: 8000,
-            logTag: 'JUDGMENT',
-          });
-          responseText = out.rawJson;
-          usedModel = out.usedModel;
-          tokenStats = recordTokenUsage(agentId, usedModel, 'judgment', out.usage);
-        }
-
-        if (responseText) break;
-      } catch (err) {
-        const isRetryable = err.status === 429 || (err.message && (
-          err.message.includes('429') || err.message.includes('rate limit') || err.message.includes('overloaded') || err.message.includes('in-flight requests')
-        ));
-        if (isRetryable && attempt < 3) {
-          const waitMs = attempt * 3000;
-          await sleep(waitMs);
-        } else {
-          throw err;
-        }
-      }
+    const out = await callLlmWithAutoFailover({
+      systemPrompt: SYSTEM_PROMPT,
+      userPrompt: promptText,
+      primaryModel: config.GEMINI_MODEL || 'openai/gpt-4o-mini',
+      temperature: 0,
+      seed: 42,
+      paidMaxTokens: Math.min(1800, Math.max(700, candidates.length * 145)),
+      freeMaxTokens: 8000,
+      logTag: 'JUDGMENT',
+    });
+    const usedModel = `${out.usedKey}:${out.usedModel}`;
+    const tokenStats = recordTokenUsage(agentId, out.usedModel, 'judgment', out.usage);
+    if (out.rotations && out.rotations.length > 0) {
+      logTrace(agentId, runId, 'KEY_ROTATE', 'warn', `Auto-rotated after error: ${out.rotations.join(' | ')} -> succeeded on ${usedModel}`);
     }
-
-    if (!responseText) throw new Error('All inference paths failed — no response received.');
-
-    let parsed;
-    try {
-      parsed = JSON.parse(responseText);
-    } catch (_) {
-      const jsonMatch = responseText.match(/\{[\s\S]*\}/);
-      if (!jsonMatch) throw new Error(`No JSON found in response: ${responseText.substring(0, 200)}`);
-      parsed = JSON.parse(jsonMatch[0]);
-    }
+    const parsed = out.parsed;
     const rawJudgments = parsed.judgments || [];
 
     const db = getDb();

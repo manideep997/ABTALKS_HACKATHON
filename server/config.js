@@ -2,24 +2,56 @@
 
 require('dotenv').config();
 
+// ─── Multi-Key Pool Collection ────────────────────────────────────────────────
+
+function collectKeys(baseNames = []) {
+  const found = [];
+  const pushVal = (raw) => {
+    if (!raw || typeof raw !== 'string') return;
+    for (const part of raw.split(',')) {
+      const k = part.trim();
+      if (!k || /^(your[-_]|placeholder|changeme)/i.test(k)) continue;
+      if (!found.includes(k)) found.push(k);
+    }
+  };
+
+  for (const base of baseNames) {
+    pushVal(process.env[base]);
+    pushVal(process.env[`${base}S`]);
+    for (let i = 1; i <= 10; i++) {
+      pushVal(process.env[`${base}_${i}`]);
+    }
+  }
+  return found;
+}
+
+const OPENROUTER_KEYS = collectKeys(['OPENROUTER_API_KEY']);
+const GEMINI_KEYS = collectKeys(['GEMINI_API_KEY', 'GOOGLE_API_KEY']);
+const NVIDIA_KEYS = collectKeys(['NVIDIA_API_KEY']);
+const GROQ_KEYS = collectKeys(['GROQ_API_KEY']);
+const OPENAI_KEYS = collectKeys(['OPENAI_API_KEY']);
+
+const HAS_ANY_LLM_KEY =
+  OPENROUTER_KEYS.length > 0 ||
+  GEMINI_KEYS.length > 0 ||
+  NVIDIA_KEYS.length > 0 ||
+  GROQ_KEYS.length > 0 ||
+  OPENAI_KEYS.length > 0;
+
 // ─── Validation ───────────────────────────────────────────────────────────────
 
-const REQUIRED_FOR_LIVE_MODE = ['OPENROUTER_API_KEY', 'GEMINI_MODEL'];
 const allowMock = process.env.ALLOW_MOCK_MODE === 'true';
 const isVercel = !!process.env.VERCEL;
 
-if (!allowMock) {
-  for (const key of REQUIRED_FOR_LIVE_MODE) {
-    if (!process.env[key]) {
-      const msg = `[CONFIG ERROR] Missing required environment variable: ${key}.\n` +
-          `Set it in .env, or set ALLOW_MOCK_MODE=true to run in transparent mock mode.`;
-      if (isVercel) {
-        console.error(msg); // Don't exit — let Vercel handle it gracefully
-      } else {
-        console.error(msg);
-        process.exit(1);
-      }
-    }
+if (!allowMock && !HAS_ANY_LLM_KEY) {
+  const msg =
+    '[CONFIG ERROR] No LLM API keys found in environment.\n' +
+    'Set OPENROUTER_API_KEY (or _1.._10 / comma-separated), NVIDIA_API_KEY, GEMINI_API_KEY, or set ALLOW_MOCK_MODE=true.';
+  if (isVercel) {
+    console.error(msg);
+  } else {
+    console.error(msg);
+    process.exit(1);
   }
 }
 
@@ -31,19 +63,23 @@ const safeModel = rawModel && !/^(nvapi-|sk-|AIza)/.test(rawModel) ? rawModel : 
 module.exports = {
   PORT: parseInt(process.env.PORT || '3000', 10),
 
-  // LLM — NVIDIA NIM (primary), Google AI Studio, or OpenRouter proxy
-  GEMINI_API_KEY: process.env.GEMINI_API_KEY || null,
-  NVIDIA_API_KEY: process.env.NVIDIA_API_KEY || null,
-  OPENROUTER_API_KEY: process.env.OPENROUTER_API_KEY || null,
+  // Multi-key provider pools
+  OPENROUTER_KEYS,
+  GEMINI_KEYS,
+  NVIDIA_KEYS,
+  GROQ_KEYS,
+  OPENAI_KEYS,
+  HAS_ANY_LLM_KEY,
+
+  // Primary convenience fields (backward compatible)
+  GEMINI_API_KEY: GEMINI_KEYS[0] || null,
+  NVIDIA_API_KEY: NVIDIA_KEYS[0] || null,
+  OPENROUTER_API_KEY: OPENROUTER_KEYS[0] || null,
   GEMINI_MODEL: safeModel,
 
-  // Mock mode — transparent only, never silent
   ALLOW_MOCK_MODE: allowMock,
-
-  // Scheduler
   CRON_SCHEDULE: process.env.CRON_SCHEDULE || '*/30 * * * *',
 
-  // Persona identity — locked for this build
   PERSONA: {
     id: 'sable',
     name: 'Sable',

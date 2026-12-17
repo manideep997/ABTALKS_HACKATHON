@@ -16,7 +16,7 @@ let lastCycleAt = null;
 let lastCycleResult = null;
 let cronJob = null;
 
-if (!config.ALLOW_MOCK_MODE && (!config.OPENROUTER_API_KEY || config.OPENROUTER_API_KEY.includes('placeholder'))) {
+if (!config.ALLOW_MOCK_MODE && !config.HAS_ANY_LLM_KEY) {
   schedulerStatus = 'blocked_no_key';
 }
 
@@ -30,7 +30,7 @@ async function runCycle(agentId = 'sable') {
   lastCycleAt = new Date().toISOString();
   const runId = `run_${Date.now().toString(36)}`;
 
-  if (!config.ALLOW_MOCK_MODE && (!config.OPENROUTER_API_KEY || config.OPENROUTER_API_KEY.includes('placeholder'))) {
+  if (!config.ALLOW_MOCK_MODE && !config.HAS_ANY_LLM_KEY) {
     schedulerStatus = 'blocked_no_key';
     lastCycleResult = 'skipped_blocked';
     isCycleRunning = false;
